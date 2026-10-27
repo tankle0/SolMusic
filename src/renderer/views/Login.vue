@@ -6,6 +6,7 @@ defineOptions({ name: 'login-page' });
 import { ref, onMounted, onUnmounted, reactive, watch } from 'vue';
 import { useRouter } from 'vue-router';
 import { useUserStore } from '@/stores/user';
+import { useSettingStore } from '@/stores/setting';
 import { captureUserSession } from '@/utils/userSession';
 import {
   getLoginQrKey,
@@ -54,6 +55,15 @@ import {
 
 const router = useRouter();
 const userStore = useUserStore();
+const settingStore = useSettingStore();
+
+const triggerAutoReceiveVipAfterLogin = () => {
+  if (!settingStore.autoReceiveVip) return;
+
+  void userStore.autoReceiveVipIfNeeded().catch((error) => {
+    logger.warn('Login', 'Auto receive VIP after login skipped:', error);
+  });
+};
 
 type LoginMethod = 'kugou' | 'sms' | 'account' | 'qq' | 'wechat';
 
@@ -119,6 +129,7 @@ const qrError = ref('');
 const completeLogin = (data: Record<string, unknown>) => {
   if (!isLoginActive || isLoginDone || !ownsLoginSession()) return;
   userStore.login(data);
+  triggerAutoReceiveVipAfterLogin();
   isLoginDone = true;
   invalidateQrSession();
   completeKugouLoginVerification();

@@ -33,8 +33,16 @@ Before moving another dependency:
 
 The server submodule has its own runtime dependencies. CI replaces its pnpm
 workspace links with an npm production install before packaging. When preparing
-local comparison builds, use an equivalent flat production dependency directory;
+local builds, the `build:win`, `build:mac`, and `build:linux` scripts do the same
+using `scripts/install-server-production.cjs`. It clears the server's pnpm
+workspace links before creating a flat npm production dependency directory;
 copying workspace symlinks through `extraResources` can create broken links.
+
+Those build scripts also build the SQLite store and audio player Native addons
+when they are missing. The Windows build additionally builds the platform
+adapter used by taskbar and window integration. All other Native addons must
+still be present for the current platform and architecture before packaging;
+see the Native build instructions in the README.
 
 Bundled third-party code still has license obligations when its package is a
 development dependency. Keep `LICENSES` and `THIRD_PARTY_NOTICES.md` in the package.

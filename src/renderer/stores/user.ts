@@ -1,10 +1,13 @@
 import { defineStore } from 'pinia';
 import {
+  claimDayVip,
+  getServerNow,
   getUserDetail,
   getUserInfo,
   getUserFollow,
   getUserGradeInfo,
   getUserVipDetail,
+  upgradeDayVip,
   updateUserAvatar,
   updateUserProfile,
   type UpdateUserProfileParams,
@@ -123,6 +126,7 @@ export const useUserStore = defineStore('user', {
     isLoggedIn: false,
     hasFetchedUserInfo: false,
     isFetchingUserInfo: false,
+    isAutoClaimingVip: false,
     followedArtistIds: new Set<string>(),
     hasFetchedFollowedArtists: false,
     accountRevision: 0,
@@ -348,6 +352,73 @@ export const useUserStore = defineStore('user', {
       }
     },
 
+    async autoReceiveVipIfNeeded() {
+      if (!this.isLoggedIn || this.isAutoClaimingVip) return;
+      this.isAutoClaimingVip = true;
+      const revision = this.accountRevision;
+
+      try {
+        const today = await this.getServerToday();
+        if (!this.isLoggedIn || revision !== this.accountRevision) return;
+
+        try {
+          await claimDayVip(today);
+        } catch (error) {
+          logger.warn('UserStore', 'VIP claim: claimDayVip failed:', error);
+        }
+
+        if (!this.isLoggedIn || revision !== this.accountRevision) return;
+        try {
+          await upgradeDayVip();
+        } catch (error) {
+          logger.warn('UserStore', 'VIP claim: upgradeDayVip failed:', error);
+        }
+
+        if (!this.isLoggedIn || revision !== this.accountRevision) return;
+        await this.fetchUserInfo();
+        if (revision === this.accountRevision && this.isLoggedIn) {
+          this.hasFetchedUserInfo = true;
+        }
+      } catch (error) {
+        logger.warn('UserStore', 'Auto receive VIP failed:', error);
+      } finally {
+        this.isAutoClaimingVip = false;
+      }
+    },
+
+    async getServerToday(): Promise<string> {
+      try {
+        const response = await getServerNow();
+        if (response && typeof response === 'object') {
+          const record = response as Record<string, unknown>;
+          const source =
+            record.data && typeof record.data === 'object'
+              ? (record.data as Record<string, unknown>)
+              : record;
+          const candidates = [
+            source.now,
+            source.time,
+            source.timestamp,
+            source.server_time,
+            source.serverTime,
+          ];
+
+          for (const candidate of candidates) {
+            const value = Number(candidate);
+            if (!Number.isFinite(value) || value <= 0) continue;
+            const milliseconds = value > 1e12 ? value : value * 1000;
+            const beijingDate = new Date(milliseconds + 8 * 60 * 60 * 1000);
+            return beijingDate.toISOString().split('T')[0];
+          }
+        }
+      } catch (error) {
+        logger.warn('UserStore', 'Failed to get server time, using local time:', error);
+      }
+
+      const beijingDate = new Date(Date.now() + 8 * 60 * 60 * 1000);
+      return beijingDate.toISOString().split('T')[0];
+    },
+
     async updateProfile(params: UpdateUserProfileParams) {
       if (!this.isLoggedIn || !this.info) throw new Error('请先登录后再修改个人资料');
       const revision = this.accountRevision;
@@ -500,6 +571,7 @@ export const useUserStore = defineStore('user', {
     omit: [
       'hasFetchedUserInfo',
       'isFetchingUserInfo',
+      'isAutoClaimingVip',
       'followedArtistIds',
       'hasFetchedFollowedArtists',
       'accountRevision',

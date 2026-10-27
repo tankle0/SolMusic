@@ -131,6 +131,7 @@ export const useSettingStore = defineStore('setting', {
     shortcutEnabled: true,
     suppressDefaultKeyBehaviors: true,
     autoPlay: true,
+    autoReceiveVip: false,
     rememberWindowSize: true,
     showPlaylistCount: true,
     lyricBarrageEnabled: false,

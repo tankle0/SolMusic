@@ -56,13 +56,18 @@ const loadNativeStorageAddon = (): NativeStorageAddon => {
     addon = nativeRequire(primaryPath) as NativeStorageAddon;
     return addon;
   } catch (primaryError) {
-    try {
-      addon = nativeRequire(join(process.cwd(), 'native/echo-sqlite-store')) as NativeStorageAddon;
-      return addon;
-    } catch (fallbackError) {
-      console.error('[Storage] Native storage addon is unavailable', primaryError, fallbackError);
-      throw fallbackError;
+    if (!app.isPackaged) {
+      try {
+        addon = nativeRequire(join(process.cwd(), 'native/echo-sqlite-store')) as NativeStorageAddon;
+        return addon;
+      } catch (fallbackError) {
+        console.error('[Storage] Native storage addon is unavailable', primaryError, fallbackError);
+        throw fallbackError;
+      }
     }
+
+    console.error(`[Storage] Failed to load native storage addon from ${primaryPath}`, primaryError);
+    throw primaryError;
   }
 };
 

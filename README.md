@@ -94,10 +94,14 @@ export LIBCLANG_PATH="$(brew --prefix llvm)/lib"
 
 ```powershell
 winget install LLVM.LLVM
-$env:LIBCLANG_PATH = "C:\Program Files\LLVM\bin"
+$llvmDirs = @("$env:ProgramFiles\LLVM", "${env:ProgramFiles(x86)}\LLVM", "D:\Program Files\LLVM")
+$dll = Get-ChildItem $llvmDirs -Filter libclang.dll -Recurse -ErrorAction SilentlyContinue |
+  Select-Object -First 1
+if (-not $dll) { throw "找不到 libclang.dll，请检查 LLVM 安装目录" }
+$env:LIBCLANG_PATH = $dll.DirectoryName
 ```
 
-`LIBCLANG_PATH` 必须指向包含 `libclang.dll` 的目录。以上设置立即作用于当前终端；如需持久化，可再执行 `setx LIBCLANG_PATH "C:\Program Files\LLVM\bin"`，新终端才会读取该持久化设置。也可使用 Visual Studio 自带 LLVM 的相应目录。
+`LIBCLANG_PATH` 必须指向包含 `libclang.dll` 的目录。以上设置立即作用于当前终端；如需持久化，可再执行 `setx LIBCLANG_PATH "$env:LIBCLANG_PATH"`，新终端才会读取该持久化设置。也可使用 Visual Studio 自带 LLVM 的相应目录。
 
 #### Linux
 

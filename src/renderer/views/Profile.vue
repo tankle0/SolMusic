@@ -9,6 +9,7 @@ import { computed, onMounted, onUnmounted, reactive, ref, toRaw, watch } from 'v
 import { captureUserSession } from '@/utils/userSession';
 import { useRouter } from 'vue-router';
 import { useUserStore } from '@/stores/user';
+import { useSettingStore } from '@/stores/setting';
 import { useLoginDeviceStore, type LoginDeviceSession } from '@/stores/loginDevices';
 import Button from '@/components/ui/Button.vue';
 import Tag from '@/components/ui/Tag.vue';
@@ -83,6 +84,7 @@ interface DetailState {
 
 const router = useRouter();
 const userStore = useUserStore();
+const settingStore = useSettingStore();
 const loginDeviceStore = useLoginDeviceStore();
 const toastStore = useToastStore();
 const userInfo = computed(() => userStore.info);
@@ -1386,6 +1388,14 @@ const loadData = async () => {
     if (isCurrent()) logger.error('Profile', 'Load Data Error:', e);
   } finally {
     if (isCurrent()) isLoading.value = false;
+  }
+
+  if (settingStore.autoReceiveVip && isCurrent()) {
+    try {
+      await userStore.autoReceiveVipIfNeeded();
+    } catch (error) {
+      logger.warn('Profile', 'Auto receive VIP skipped:', error);
+    }
   }
 };
 

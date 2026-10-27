@@ -20,7 +20,12 @@ export async function initPlayer(getWindow: () => Electron.BrowserWindow | null)
   cachedGetMainWindow = getWindow;
   const controller = new PlayerController();
   if (!controller.available) {
-    log.warn('[Main] player engine addon not found');
+    log.error('[Main] player engine addon not found', {
+      resourcesPath: process.resourcesPath,
+      cwd: process.cwd(),
+      platform: process.platform,
+      arch: process.arch,
+    });
     return null;
   }
   let initialized = false;
