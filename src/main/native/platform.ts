@@ -146,3 +146,60 @@ export function getNativeTaskbarLyric(): NativeTaskbarLyric | null {
   }
   return taskbarLyric ?? null;
 }
+
+export interface NativeWallpaperMonitorState {
+  /** 前台窗口就在这块屏上、且处于最大化：整块屏被盖住，壁纸可以停画。 */
+  foregroundMaximized: boolean;
+  /** 窗口句柄是否还有效；桌面层重建后子窗口会被销毁。 */
+  alive: boolean;
+}
+
+export interface NativeWallpaperMonitor {
+  setInterval(intervalMs: number): void;
+  stop(): void;
+}
+
+export interface NativeWallpaper {
+  /** 挂到桌面层（WorkerW）。返回值没有意义：失败会直接抛错。 */
+  wallpaperAttach(handle: string): void;
+  wallpaperResize(handle: string, x: number, y: number, width: number, height: number): void;
+  wallpaperDetach(handle: string): void;
+  WallpaperMonitor: new (
+    handle: string,
+    intervalMs: number,
+    callback: (state: NativeWallpaperMonitorState) => void,
+  ) => NativeWallpaperMonitor;
+  /** 当前是否有独占全屏程序（D3D 全屏 / 演示模式）；不需要任何窗口句柄。 */
+  isExclusiveFullscreen?: () => boolean;
+}
+
+let wallpaper: NativeWallpaper | null | undefined;
+export function getNativeWallpaper(): NativeWallpaper | null {
+  if (wallpaper !== undefined) return wallpaper;
+  wallpaper = null;
+  if (process.platform !== 'win32') return null;
+  try {
+    const candidate = loadAddon();
+    if (
+      typeof candidate.wallpaperAttach !== 'function' ||
+      typeof candidate.WallpaperMonitor !== 'function'
+    )
+      throw new Error('Rebuild echo-platform-adaptor for the desktop wallpaper');
+    wallpaper = candidate as NativeWallpaper;
+  } catch (error) {
+    log.warn('[NativePlatform] Wallpaper unavailable:', error);
+  }
+  return wallpaper ?? null;
+}
+
+/** 独占全屏：只查系统通知状态，壁纸窗口不在时也能问。 */
+export function isExclusiveFullscreenActive(): boolean {
+  const native = getNativeWallpaper();
+  if (!native?.isExclusiveFullscreen) return false;
+  try {
+    return native.isExclusiveFullscreen() === true;
+  } catch (error) {
+    log.warn('[NativePlatform] 读取全屏状态失败:', error);
+    return false;
+  }
+}

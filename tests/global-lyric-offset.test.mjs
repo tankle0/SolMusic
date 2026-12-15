@@ -1,5 +1,6 @@
 import * as embeddedTags from '../src/shared/embeddedMetadata.ts';
 import assert from 'node:assert/strict';
+import { LYRIC_PAGE_INK, resolveLyricPageIsDark } from '../src/shared/lyricPageAppearance.ts';
 import { test } from 'node:test';
 import { readFileSync } from 'node:fs';
 import { transformSync } from 'esbuild';
@@ -42,8 +43,16 @@ const { useLyricStore } = compile('../src/renderer/stores/lyric.ts', {
   '@/plugins/lyrics': {},
   '@/services/opencc': { convertLyricLinesForDisplay: async (lines) => lines },
   './theme': {},
+
+  './setting': {
+    resolveLyricPageIsDark,
+
+    useSettingStore: () => ({ lyricPageAppearanceMode: 'dark' }),
+
+    LYRIC_PAGE_INK,
+  },
   '../../shared/lyricOffset': offset,
-    '../../shared/embeddedMetadata': embeddedTags,
+  '../../shared/embeddedMetadata': embeddedTags,
   '../../shared/opencc': opencc,
 });
 const store = () => useLyricStore(pinia.createPinia());
@@ -239,9 +248,24 @@ test('paused global calibration reaches now-playing/taskbar, Mini and desktop sn
     './store': { useDesktopLyricStore: () => desktop },
     '@/utils/shortcuts': {},
     '@/utils/lruMap': lruMap,
+    '@/views/lyric/portraitCollapseState': { portraitLyricCollapsed: { value: false } },
     '@/utils/playbackQueuePresentation': { getPlaybackQueuePresentation: () => ({ title: '' }) },
     '@/stores/playlist/helpers': { resolveFavoriteSongKey: () => 'a' },
+    '@/plugins/favorites': {
+      favoriteExtensionsRevision: { value: 0 },
+      isPluginCustomSong: () => false,
+      pluginFavoriteStateForSong: () => ({
+        available: false,
+        known: false,
+        favorite: false,
+        loading: false,
+        busy: false,
+        error: '',
+      }),
+      togglePluginFavoriteForSong: () => {},
+    },
     '../../shared/nowPlaying': nowPlaying,
+    '../../shared/lyricOffset': offset,
     '../../shared/lyrics': lyrics,
     '../../shared/desktopLyric': desktopLyric,
     '../../shared/miniPlayer': miniPlayer,
@@ -258,8 +282,12 @@ test('paused global calibration reaches now-playing/taskbar, Mini and desktop sn
     const dispose = await api[init]();
     t.after(dispose);
   }
-  const verify = (expected, expectedTrackOffset) => {
-    assert.equal(patches.nowPlaying.filter((p) => p.lyric).at(-1).lyric.timeOffset, expected);
+  const verify = (expected, expectedTrackOffset, expectedGlobal) => {
+    const nowPlayingLyric = patches.nowPlaying.filter((p) => p.lyric).at(-1).lyric;
+    assert.equal(nowPlayingLyric.timeOffset, expected);
+    // 镜像窗口靠这两个字段各存两份偏移，只送合计值它就得反推、会算错。
+    assert.equal(nowPlayingLyric.trackTimeOffset, expectedTrackOffset);
+    assert.equal(nowPlayingLyric.globalTimeOffset, expectedGlobal);
     assert.equal(patches.miniPlayer.filter((p) => p.lyric).at(-1).lyric.timeOffset, expected);
     const desktopPatch = patches.desktopLyric.filter((p) => 'lyricTimeOffset' in p).at(-1);
     assert.equal(desktopPatch.lyricTimeOffset, expected);
@@ -270,15 +298,15 @@ test('paused global calibration reaches now-playing/taskbar, Mini and desktop sn
   lyric.setGlobalTimeOffset(400);
   await vue.nextTick();
   await new Promise((resolve) => setTimeout(resolve, 120));
-  verify(500, 100);
+  verify(500, 100, 400);
   commands.nowPlaying('lyricOffsetReset');
   await vue.nextTick();
   await new Promise((resolve) => setTimeout(resolve, 120));
-  verify(400, 0);
+  verify(400, 0, 400);
   lyric.setGlobalTimeOffset(-300);
   await vue.nextTick();
   await new Promise((resolve) => setTimeout(resolve, 120));
-  verify(-300, 0);
+  verify(-300, 0, -300);
 });
 
 test('old profiles default to zero; global calibration persists across track changes and lyric clearing', () => {
@@ -376,11 +404,24 @@ test('SQLite persistence saves both scopes and restores them in a new store', as
       },
     },
   };
+  // sqlitePersist 内部用常驻 effectScope 订阅待持久化字段；测试释放 Pinia 前先停止
+  // 这些 scope，避免 watcher 在 $state 被清空后继续读取。
+  const persistScopes = [];
+  const vueForPersist = {
+    ...vue,
+    effectScope: (detached) => {
+      const scope = vue.effectScope(detached);
+      persistScopes.push(scope);
+      return scope;
+    },
+  };
   const plugin = compile(
     '../src/renderer/stores/sqlitePersist.ts',
     {
+      vue: vueForPersist,
       '../../shared/storePersistence': persistence,
       '@/utils/logger': { warn() {} },
+      '@/utils/windowSurface': { isWallpaperSurface: () => false },
     },
     window,
   );
@@ -404,6 +445,7 @@ test('SQLite persistence saves both scopes and restores them in a new store', as
   await plugin.waitForSqlitePersistHydration();
   second.loadedHash = 'a';
   assert.equal(second.currentTimeOffset, 300);
+  persistScopes.forEach((scope) => scope.stop());
   pinia.disposePinia(firstPinia);
   pinia.disposePinia(secondPinia);
 });

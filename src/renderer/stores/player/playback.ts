@@ -15,7 +15,20 @@ import {
 import { consumePlayedQueuedNextTrack } from '../../../shared/playbackQueueExecution';
 import type { PluginAudioSourceTransformStage } from '@/plugins/audioSource';
 import { isPlayableSong } from '@/utils/song';
-import type { PlayerState } from './state';
+import { HISTORY_SOURCE_BIT, resolveHistorySourceBit } from '@/utils/historySource';
+import type { PlayerState, ResumeClaim } from './state';
+import type { ResumeScopeKind } from './resume';
+import {
+  activeResumeClaim,
+  registerResumeScope,
+  resolveResumeEntry,
+  resolveResumePosition,
+  resumeClaimFromQueues,
+  resumeOwnership,
+  resumeRecordForScope,
+} from './resume';
+import { maybeShowResumeHint, resumeHintState } from '@/utils/resumeHint';
+import router from '@/router';
 import { normalizePlayerErrorPayload, type PlayerEngine } from '@/utils/player';
 import type { usePlaylistStore } from '../playlist';
 import type { useSettingStore } from '../setting';
@@ -111,6 +124,7 @@ export const createPlaybackManager = (
   clearPlaybackNotice: (trackId?: string | number | null) => void,
   handleOutputDeviceError?: (error: unknown) => Promise<boolean>,
   onGaplessTrackEnded?: () => void,
+  onPlaybackStopped?: () => void,
 ) => {
   const completeEmbeddedMetadata = createEmbeddedMetadataCompleter({
     read: async (seq, includeCover) => {
@@ -216,7 +230,9 @@ export const createPlaybackManager = (
     state.currentPlaylist = list;
     if (!state.historyLocalRecorded) {
       state.historyLocalRecorded = true;
-      void useHistoryStore().recordPlay(candidate.track);
+      void useHistoryStore().recordPlay(candidate.track, {
+        source: HISTORY_SOURCE_BIT.personalFm,
+      });
     }
     void playlistStore.replenishPersonalFmBuffer();
     return true;
@@ -601,7 +617,9 @@ export const createPlaybackManager = (
         if (!(await recoverFailedFmCommit(requestSeq))) return true;
         if (!state.historyLocalRecorded) {
           state.historyLocalRecorded = true;
-          void useHistoryStore().recordPlay(toRawSong(track));
+          void useHistoryStore().recordPlay(toRawSong(track), {
+            source: resolveCurrentHistorySourceBit(),
+          });
         }
         state.duration = engine.duration;
         const meta = buildMediaMeta(track);
@@ -711,6 +729,13 @@ export const createPlaybackManager = (
       sourceQueue,
       list: sourceQueue ? sourceQueue.songs : (state.currentPlaylist ?? []),
     };
+  };
+
+  /** 当前播放所属队列对应的官方私 FM 来源位（写入本地播放历史，后续上传 client_playlist.s）。 */
+  const resolveCurrentHistorySourceBit = () => {
+    const queueId = state.currentSourceQueueId ?? playlistStore.activeQueue?.id ?? null;
+    const queue = queueId ? playlistStore.getQueueById(queueId) : undefined;
+    return resolveHistorySourceBit(queue?.type, queueId);
   };
 
   const getGaplessPrepareKey = (decision: PlaybackNextDecision) =>
@@ -1176,7 +1201,7 @@ export const createPlaybackManager = (
     }
     engine.updateMediaPlaybackState(buildMediaState(state));
     state.historyLocalRecorded = true;
-    void useHistoryStore().recordPlay(snapshot);
+    void useHistoryStore().recordPlay(snapshot, { source: resolveCurrentHistorySourceBit() });
     void resolver.fetchClimaxMarks(targetTrack);
     void completeEmbeddedMetadata();
     const notice = formatTrackTransitionNotice(transition, state.currentTime);
@@ -1453,6 +1478,14 @@ export const createPlaybackManager = (
     }, delayMs);
   };
 
+  /** 队列自己带出来的详情页归属：只有这次播放确实来自该队列才认，避免上一次的归属残留到别处。 */
+  const queueResumeClaim = (queueId: string | null | undefined) => {
+    const id = queueId == null ? '' : String(queueId);
+    if (!id) return null;
+    const queue = playlistStore.playbackQueues.find((item) => item.id === id);
+    return queue?.resumeScope ?? null;
+  };
+
   const playTrack = async (
     id: string,
     playlist?: Song[],
@@ -1467,6 +1500,8 @@ export const createPlaybackManager = (
       fallbackOnPreResolvedFailure?: boolean;
       onPreResolvedFailure?: (reason: string) => void;
       fmCandidate?: PersonalFmCandidate;
+      /** 详情页点播带的续播认领；不带就说明这次播放不属于任何桶。 */
+      resumeClaim?: ResumeClaim | null;
     },
   ) => {
     const requestSeq = ++state.playbackRequestSeq;
@@ -1480,7 +1515,7 @@ export const createPlaybackManager = (
       if (requestSeq !== state.playbackRequestSeq) return;
       if (state.historyLocalRecorded) return;
       state.historyLocalRecorded = true;
-      void useHistoryStore().recordPlay(song);
+      void useHistoryStore().recordPlay(song, { source: resolveCurrentHistorySourceBit() });
     };
     const sourceList = playlist
       ? toRawSongList(playlist)
@@ -1501,12 +1536,42 @@ export const createPlaybackManager = (
       playlistStore.favorites.find((s) => String(s.id) === resolvedId);
 
     if (!track) return;
+    // 认领只属于真正起播的这次：找不到曲目就不动认领与静音，旧曲目的写入继续走它原来的线。
+    // 认领只在这次起播有效：详情页点播会带；队列上记着归属的（详情页起播那次写下的），
+    // 在同一队列里点别的歌、上一首下一首也接着认，否则整张连播会掉回单曲线。
+    state.resumeClaim = options?.resumeClaim ?? queueResumeClaim(options?.sourceQueueId ?? null);
+    // 新的起播就是新的一次播放：上次删卡留下的静音不再适用。
+    state.resumeClaimMuted = null;
     const sourceQueueId =
       options?.sourceQueueId ??
       playlistStore.activeQueue?.id ??
       playlistStore.activeQueueId ??
       null;
     state.currentSourceQueueId = sourceQueueId;
+    // 重启后从恢复队列起播：scopeMetaCache 是会话内存，重启即空，这条线第一次写进度时
+    // 按认领新建的桶会拿到空名字/空封面。队列自带归属且桶还没有名字时，用队列标题/封面
+    // 兜底登记（队列标题就是详情页建队列时写的实体名，不算更差的 meta）；桶已有名字就
+    // 不调用——registerResumeScope 的合并语义是非空即覆盖，不能拿兜底值盖掉详情页写的。
+    const ownedQueue = sourceQueueId
+      ? playlistStore.playbackQueues.find((item) => item.id === sourceQueueId)
+      : undefined;
+    const ownedScope = ownedQueue?.resumeScope ?? null;
+    if (ownedQueue && ownedScope) {
+      const bucket = state.resumeScopes.find(
+        (item) => item.kind === ownedScope.kind && item.id === ownedScope.id,
+      );
+      if (!bucket || !bucket.name) {
+        registerResumeScope(state, ownedScope.kind, ownedScope.id, {
+          name: ownedQueue.title,
+          cover: ownedQueue.coverUrl,
+        });
+      }
+    }
+    // 真正起播也算一次队列使用（对齐上游 markActiveUsed）：使用记录按账号隔离，
+    // 避免“最近常听”把上个账号打开的队列算到当前账号头上。起播路径不会整份持久化
+    // 队列元数据，这里补一次 meta 写，把账号使用序号落库。
+    const usageQueue = playlistStore.recordPlaybackQueueUsage(sourceQueueId);
+    if (usageQueue) playlistStore.persistQueueMetaToStorage(usageQueue);
     if (!options?.preResolved) clearGaplessPreparedSource();
 
     if (!isPlayableSong(track)) {
@@ -1548,7 +1613,27 @@ export const createPlaybackManager = (
     state.currentResolvedAudioEffect = 'none';
     state.currentResolvedAudioLoudness = null;
     state.currentResolvedSourceKind = track.source === 'cloud' ? 'cloud' : 'catalog';
-    state.currentTime = 0;
+    // 记录线归属：只有「这次播放的列表就是这个队列」时才算该队列对应的详情页，
+    // 否则一律按单曲播放。以前从 activeQueue 兜底推断，导致在搜索里播一首歌会沿用
+    // 上次打开过的有声/专辑页队列，把这单曲顶到那条记录线上。
+    // 有记录线就接着上次的位置播：≥30 秒（RESUME_MIN_DURATION_SEC）的内容都会记，
+    // 长内容记在桶线上，普通歌曲记在 single 上；不足 30 秒、或已经放到结尾的不记。
+    const resumeEntry = resolveResumeEntry(state, {
+      playMode: state.playMode,
+      albumId: track.albumId ?? null,
+      ...resumeOwnership(track, state.currentSourceQueueId),
+      // 认领优先用这次起播带的；没有就退回队列上记着的归属（重启恢复的队列没有起播认领）
+      claim: activeResumeClaim(
+        state,
+        resumeClaimFromQueues(playlistStore.playbackQueues, state.currentSourceQueueId),
+      ),
+    });
+    state.currentTime = resolveResumePosition(
+      state,
+      resolvedId,
+      Number(track.duration) || 0,
+      resumeEntry,
+    );
     state.currentTimeUpdatedAt = Date.now();
     state.duration = 0;
     beginPlaybackIntent(state, {
@@ -1692,6 +1777,15 @@ export const createPlaybackManager = (
     try {
       await engine.setSource(state.currentPlaybackSource ?? resolved.url, { force: true });
       if (requestSeq !== state.playbackRequestSeq) return;
+      // 0.5 秒只是「没必要为这点偏差再 seek 一次」的门槛；回倒的 3 秒是
+      // RESUME_REWIND_SEC 在 resolveResumePosition 里已经算完的结果，这里不再减。
+      if (state.currentTime > 0.5) {
+        try {
+          await engine.seek(state.currentTime);
+        } catch (error) {
+          logger.warn('PlayerPlayback', 'Resume position seek failed', error);
+        }
+      }
       if (
         options?.fmCandidate &&
         options.fmCandidate.sessionEpoch !== playlistStore.personalFmSessionEpoch
@@ -1768,6 +1862,35 @@ export const createPlaybackManager = (
     }
   };
 
+  // 按播放键接着播这一首要能把续播卡亮一下（播放条、任务栏歌词、媒体键最终都走这里）：
+  // 播放中暂停再点、冷启动第一次点、播完之后再点，三条路都算。
+  // 详情页有自己的常驻卡，那边不弹，也不打断它；普通卡再触发一次就顶替（内容和 10 秒重新算）。
+  const showResumeCard = () => {
+    if (resumeHintState.persistent) return;
+    // 认路由元信息而不是写死路由名：详情页改名后这里不会静默失效、重复弹卡。
+    if (router.currentRoute.value.meta?.resumeHintCardHost) {
+      return;
+    }
+    // 歌单桶只认「当前队列就是这个歌单」：歌本身查不出所属歌单，不猜
+    const queueId = String(
+      state.currentSourceQueueId ??
+        playlistStore.activeQueue?.id ??
+        playlistStore.activeQueueId ??
+        '',
+    );
+    maybeShowResumeHint(
+      state.currentTrackSnapshot,
+      state.resumeScopes ?? [],
+      (scope) =>
+        resumeRecordForScope(state, {
+          kind: (scope.kind ?? 'audiobook') as ResumeScopeKind,
+          id: String(scope.id ?? ''),
+          trackId: String(scope.trackId ?? ''),
+        }),
+      { queueId },
+    );
+  };
+
   const togglePlay = async () => {
     if (state.isResuming) return;
 
@@ -1803,6 +1926,17 @@ export const createPlaybackManager = (
         await playPersonalFmTrack(state.currentTrackSnapshot ?? undefined);
         return;
       }
+      showResumeCard();
+      await playTrack(state.currentTrackId, list, { sourceQueueId });
+      return;
+    }
+
+    showResumeCard();
+
+    // 直播流暂停恢复 = 重新加入直播：直播源的分片窗口已随时间前移，旧连接内容过期，
+    // 重走解析加载拿到新鲜 URL（对齐 next 版"恢复即重新加入"语义）。
+    if (state.isLiveStream) {
+      const { sourceQueueId, list } = getPlaybackSourceContext();
       await playTrack(state.currentTrackId, list, { sourceQueueId });
       return;
     }
@@ -1845,6 +1979,8 @@ export const createPlaybackManager = (
 
   const seek = (time: number): Promise<void> => {
     if (!Number.isFinite(time)) return Promise.resolve();
+    // 直播流时间轴不可 seek，直接忽略（引擎层同样有门禁）
+    if (state.isLiveStream) return Promise.resolve();
     fmAdvanceId++;
     const effectiveDuration = engine.duration > 0 ? engine.duration : state.duration;
     const targetTime = Math.max(0, Math.min(effectiveDuration, time));
@@ -2191,6 +2327,8 @@ export const createPlaybackManager = (
   };
 
   const stop = () => {
+    // 停止前结算本地收听时长（currentTrackSnapshot 随后会被清空）
+    onPlaybackStopped?.();
     state.mvAudioFallbackFailureReason = '';
     fmAdvanceId++;
     pendingFmLoad = null;

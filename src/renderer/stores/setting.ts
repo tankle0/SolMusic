@@ -11,6 +11,7 @@ import {
 import { applyWindowBackground } from '@/utils/windowBackground';
 import { defineStore } from 'pinia';
 import { normalizeClosePreferences, type CloseBehavior, type ThemeMode } from '../../shared/app';
+import { DEFAULT_DEVTOOLS_DEBUG_PORT } from '../../shared/devTools';
 import type { RecognizeAudioSource } from '../../shared/recognize';
 import { normalizeLogSettings, type AppLogLevel, type LogSettings } from '../../shared/logging';
 import type { AudioQualityValue, OutputDeviceOption, OutputDeviceStatus } from '../types';
@@ -48,8 +49,8 @@ import {
   type DspPresetBank,
 } from '../../shared/dspProviderSettings';
 
-export const DEFAULT_SHORTCUT_LABELS: Record<string, string> = {
-  togglePlayback: '⌘Space',
+/** 本地快捷键中不随平台变化的部分 */
+const COMMON_DEFAULT_SHORTCUT_LABELS: Record<string, string> = {
   previousTrack: '⌘←',
   nextTrack: '⌘→',
   seekBackward: '⌥⌘←',
@@ -62,9 +63,19 @@ export const DEFAULT_SHORTCUT_LABELS: Record<string, string> = {
   toggleFavorite: '⌘L',
   togglePlayMode: '⌘P',
   toggleMiniPlayer: '⌘I',
-  toggleWindow: '⌘W',
   toggleSidebar: '⌘B',
 };
+
+/** 按平台解析本地快捷键默认值：Windows 用裸 Space 切换播放，其余平台维持 ⌘Space。
+ *  抽成纯函数让模块求值、恢复动作与测试共用同一平台判定，避免分支漂移。 */
+export const resolveDefaultShortcutLabels = (platform?: string | null): Record<string, string> => ({
+  ...COMMON_DEFAULT_SHORTCUT_LABELS,
+  togglePlayback: platform === 'win32' ? 'Space' : '⌘Space',
+});
+
+export const DEFAULT_SHORTCUT_LABELS: Record<string, string> = resolveDefaultShortcutLabels(
+  typeof window !== 'undefined' ? window.electron?.platform : undefined,
+);
 
 export const DEFAULT_GLOBAL_SHORTCUT_LABELS: Record<string, string> = {
   togglePlayback: '⌘⇧Space',
@@ -111,6 +122,12 @@ const toImpulseResponseFilePayload = (file: SpatialAudioEffectEntry): SpatialAud
   vpfPath: file.vpfPath,
 });
 
+/** 歌词页外观模式的类型、纯解析函数与墨色锚点定义在 shared 纯模块，此处转发导出
+ * 便于 store 消费方沿用单一导入面（tests 直接 import shared 真实现）。 */
+import type { LyricPageAppearanceMode } from '../../shared/lyricPageAppearance';
+export type { LyricPageAppearanceMode };
+export { resolveLyricPageIsDark, LYRIC_PAGE_INK } from '../../shared/lyricPageAppearance';
+
 export const useSettingStore = defineStore('setting', {
   state: () => ({
     titlebarLayout: emptyTitlebarLayout(),
@@ -144,6 +161,18 @@ export const useSettingStore = defineStore('setting', {
     hideMenuBarInBackground: false,
     playbackQueueMode: 'context' as 'context' | 'single',
     autoPlayOnLaunch: false,
+    /** 有声详情页「定位上次播放」后是否自动续播（高亮结束再起播）。 */
+    resumeAutoPlayOnLocate: false,
+    /** 续播卡总开关：关掉后提示卡、详情页卡、搜索页卡叠都不再出现 */
+    resumeHintEnabled: true,
+    /** 播放时自动弹出的续播提示卡 */
+    resumeHintPopupEnabled: true,
+    /** 详情页常驻的续播卡 */
+    resumeHintPageEnabled: true,
+    /** 搜索页的续播卡叠 */
+    resumeHintDeckEnabled: true,
+    /** 续播卡贴多久自己收走（秒） */
+    resumeHintVisibleSecs: 10,
     volumeFade: true,
     volumeFadeTime: 1000,
     /** 歌曲过渡设置：无缝 / 淡入淡出 / 智能混音基础 / 智能混音进阶 / 关闭。 */
@@ -168,6 +197,8 @@ export const useSettingStore = defineStore('setting', {
     lyricCollapseHideControls: false,
     lyricPageBackgroundBlur: false,
     lyricPageBackgroundRhythm: false,
+    /** 歌词页外观模式：深色 / 浅色 / 跟随主程序。默认深色保持历史沉浸体验。 */
+    lyricPageAppearanceMode: 'dark' as LyricPageAppearanceMode,
     lyricFilterEnabled: false,
     lyricFilterPattern: '',
     autoNext: false,
@@ -274,6 +305,11 @@ export const useSettingStore = defineStore('setting', {
     proxyRules: DEFAULT_NETWORK_SETTINGS.proxyRules,
     proxyUsername: DEFAULT_NETWORK_SETTINGS.proxyUsername,
     proxyBypassRules: DEFAULT_NETWORK_SETTINGS.proxyBypassRules,
+    dohProvider: DEFAULT_NETWORK_SETTINGS.dohProvider,
+    dohCustomUrl: DEFAULT_NETWORK_SETTINGS.dohCustomUrl,
+    userAgent: DEFAULT_NETWORK_SETTINGS.userAgent,
+    kugouUserAgent: DEFAULT_NETWORK_SETTINGS.kugouUserAgent,
+    playerUserAgent: DEFAULT_NETWORK_SETTINGS.playerUserAgent,
     kugouApiTimeoutSecs: DEFAULT_NETWORK_SETTINGS.kugouApiTimeoutSecs,
     playerNetworkTimeoutSecs: DEFAULT_NETWORK_SETTINGS.playerNetworkTimeoutSecs,
     // 播放卡死检测：播放中进度超过该秒数无推进则判定卡死并自动恢复（0=禁用）
@@ -287,6 +323,8 @@ export const useSettingStore = defineStore('setting', {
     lyricOffsetStep: 0.1,
     // DevTools 开关
     devToolsEnabled: false,
+    // 开发者模式 CDP 调试端口，重启后生效
+    devToolsDebugPort: DEFAULT_DEVTOOLS_DEBUG_PORT,
   }),
   getters: {
     floatingSurfaceFrosted: () => useThemeStore().floatingSurfaceFrosted,
@@ -542,6 +580,11 @@ export const useSettingStore = defineStore('setting', {
         window.electron.ipcRenderer.send('update-devtools-enabled', this.devToolsEnabled);
       }
     },
+    syncDevToolsDebugPort() {
+      if (window.electron?.ipcRenderer) {
+        window.electron.ipcRenderer.send('update-devtools-debug-port', this.devToolsDebugPort);
+      }
+    },
     getLogSettings(): LogSettings {
       return {
         level: this.logLevel,
@@ -592,6 +635,11 @@ export const useSettingStore = defineStore('setting', {
         proxyRules: this.proxyRules,
         proxyUsername: this.proxyUsername,
         proxyBypassRules: this.proxyBypassRules,
+        dohProvider: this.dohProvider,
+        dohCustomUrl: this.dohCustomUrl,
+        userAgent: this.userAgent,
+        kugouUserAgent: this.kugouUserAgent,
+        playerUserAgent: this.playerUserAgent,
         kugouApiTimeoutSecs: this.kugouApiTimeoutSecs,
         playerNetworkTimeoutSecs: this.playerNetworkTimeoutSecs,
       });
@@ -602,6 +650,11 @@ export const useSettingStore = defineStore('setting', {
       this.proxyRules = settings.proxyRules;
       this.proxyUsername = settings.proxyUsername;
       this.proxyBypassRules = settings.proxyBypassRules;
+      this.dohProvider = settings.dohProvider;
+      this.dohCustomUrl = settings.dohCustomUrl;
+      this.userAgent = settings.userAgent;
+      this.kugouUserAgent = settings.kugouUserAgent;
+      this.playerUserAgent = settings.playerUserAgent;
       this.kugouApiTimeoutSecs = settings.kugouApiTimeoutSecs;
       this.playerNetworkTimeoutSecs = settings.playerNetworkTimeoutSecs;
     },

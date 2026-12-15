@@ -1,5 +1,11 @@
 /// <reference types="@webgpu/types" />
 
+import { onWallpaperFrameModeChange, readWallpaperFrameMode } from '../../wallpaper/frameContract';
+import { cancelScheduledFrame, scheduleDrawFrame, type FrameHandle } from '../../utils/frameBudget';
+
+/** 每个自绘画布一个预算键，互不抢配额（见 utils/frameBudget）。 */
+let nextGraphicsSurfaceId = 0;
+
 export interface PluginGraphicsCapabilities {
   webgpu: boolean;
   /** The GPU canvas accepted rgba16float + extended tone mapping. */
@@ -271,6 +277,9 @@ export function createPluginGraphicsApi(deps: GraphicsDeps): PluginGraphicsApi {
       if (!['opaque', 'premultiplied'].includes(alphaMode)) throw new TypeError('无效的 alphaMode');
       watchEnvironment();
       let canvas = document.createElement('canvas');
+      // 打插件画布标记：暂停预热按它把宿主文档里的插件画布一并藏起来，诊断也按标记找画布。
+      // 测试替身造的裸 canvas 没有 dataset，缺了就跳过，别让标记打断建画布。
+      if (canvas.dataset) canvas.dataset.echoPluginGraphics = 'true';
       let device: GPUDevice | null = null;
       let context: GPUCanvasContext | null = null;
       let context2d: CanvasRenderingContext2D | null = null;
@@ -325,6 +334,8 @@ export function createPluginGraphicsApi(deps: GraphicsDeps): PluginGraphicsApi {
       if (!device) {
         // A canvas cannot switch from a GPU context to a 2D context.
         canvas = document.createElement('canvas');
+        // 2D 回退画布同样是插件画布，补同一枚标记（用途见上面 WebGPU 画布处）。
+        if (canvas.dataset) canvas.dataset.echoPluginGraphics = 'true';
         context2d = canvas.getContext('2d', { alpha: alphaMode !== 'opaque', colorSpace: 'srgb' });
         if (!context2d) throw new Error('无法创建 SDR 画布');
       }
@@ -347,7 +358,9 @@ export function createPluginGraphicsApi(deps: GraphicsDeps): PluginGraphicsApi {
         outputVerification: 'unverified',
       };
       const listeners = new Set<(state: PluginGraphicsCanvasState) => void>();
-      let animation: number | null = null;
+      const animationKey = `plugin-graphics:${nextGraphicsSurfaceId++}`;
+      let animation: FrameHandle | null = null;
+      let animationUnsubscribe: (() => void) | null = null;
       let animationGeneration = 0;
       let redraw: (() => void) | null = null;
       const emit = () => {
@@ -356,8 +369,10 @@ export function createPluginGraphicsApi(deps: GraphicsDeps): PluginGraphicsApi {
       };
       const stop = () => {
         animationGeneration++;
-        if (animation !== null) window.cancelAnimationFrame(animation);
+        cancelScheduledFrame(animation);
         animation = null;
+        animationUnsubscribe?.();
+        animationUnsubscribe = null;
       };
       const resize = (
         width = canvas.clientWidth,
@@ -544,19 +559,34 @@ export function createPluginGraphicsApi(deps: GraphicsDeps): PluginGraphicsApi {
           if (!device || state.status !== 'ready') throw new Error('当前画布不能启动 WebGPU 动画');
           stop();
           const generation = animationGeneration;
+          const alive = () => generation === animationGeneration && state.status === 'ready';
+          // 壁纸帧率契约：冻结时停住、等解除；出帧节奏交给 frameBudget 的统一预算调度器，
+          // 与浮尘、歌词共用同一套「到点才向合成器要帧」。主窗口预算恒为 0，等价于每帧 rAF。
+          const schedule = () => {
+            if (readWallpaperFrameMode().frozen) {
+              animationUnsubscribe ??= onWallpaperFrameModeChange(() => {
+                animationUnsubscribe?.();
+                animationUnsubscribe = null;
+                if (alive()) schedule();
+              });
+              return;
+            }
+            animation = scheduleDrawFrame(animationKey, tick);
+          };
           const tick = () => {
-            if (generation !== animationGeneration || state.status !== 'ready') return;
+            animation = null;
+            if (!alive()) return;
             let completed = false;
             deps.runCallback('图形动画', () => {
               surface.render(draw);
               completed = true;
             });
             if (!completed) stop();
-            if (generation !== animationGeneration || state.status !== 'ready') return;
+            if (!alive()) return;
             // Hidden/detached canvases skip GPU work; browser RAF also pauses in the background.
-            animation = window.requestAnimationFrame(tick);
+            schedule();
           };
-          animation = window.requestAnimationFrame(tick);
+          schedule();
           return () => {
             if (generation === animationGeneration) stop();
           };

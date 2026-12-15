@@ -1,4 +1,5 @@
 import * as embeddedTags from '../src/shared/embeddedMetadata.ts';
+import * as searchHighlight from '../src/shared/searchHighlight.ts';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
@@ -41,6 +42,7 @@ const discoverActions = compile('../src/renderer/stores/playlist/discoverActions
 });
 const helpers = compile('../src/renderer/stores/playlist/helpers.ts', {
   '../../../shared/embeddedMetadata': embeddedTags,
+  '../../../shared/searchHighlight': searchHighlight,
   vue,
   '@/utils/song': songUtils,
   './constants': constants,
@@ -56,6 +58,10 @@ const extractors = compile('../src/renderer/utils/extractors.ts', {
   '../../shared/object': object,
 });
 const userSession = compile('../src/renderer/utils/userSession.ts');
+const personalFmSync = compile('../src/renderer/stores/playlist/personalFmSync.ts');
+const personalFmClientPlaylist = compile(
+  '../src/renderer/stores/playlist/personalFmClientPlaylist.ts',
+);
 let fetchPersonalFm = async () => [];
 const personalFmActions = compile('../src/renderer/stores/playlist/personalFmActions.ts', {
   '@/api/music': { getPersonalFm: (...args) => fetchPersonalFm(...args) },
@@ -63,15 +69,33 @@ const personalFmActions = compile('../src/renderer/stores/playlist/personalFmAct
 
   '@/utils/userSession': userSession,
   '@/stores/user': { useUserStore: () => ({ isLoggedIn: false, accountRevision: 0, info: null }) },
+  '@/stores/historyStore': { useHistoryStore: () => ({ getAllEntries: () => [] }) },
   '@/utils/logger': { default: { warn() {} } },
   '@/utils/song': songUtils,
   '@/utils/mappers': { mapTopSong: (value) => value },
   './constants': constants,
   './helpers': helpers,
+  // 只替换构造器，其余导出（DEFAULT_HISTORY_LIMIT 等）沿用真实实现
+  './personalFmClientPlaylist': {
+    ...personalFmClientPlaylist,
+    buildPersonalFmClientPlaylist: () => [],
+    toPersonalFmCollectTracks: (songs) => songs,
+  },
+  './personalFmProfile': {
+    ensurePersonalFmProfile: async () => null,
+    getPersonalFmProfileSnapshot: () => null,
+    getPersonalFmCollectPlaylists: () => [],
+    getPersonalFmGarbageSnapshot: () => [],
+    loadPersonalFmGarbage: async () => [],
+    updatePersonalFmGarbage: async () => {},
+  },
+  './personalFmSync': personalFmSync,
 });
 const { usePlaylistStore } = compile('../src/renderer/stores/playlist/store.ts', {
   pinia,
   vue,
+  '@/stores/user': { useUserStore: () => ({ isLoggedIn: false, accountRevision: 0, info: null }) },
+  '@/utils/userSession': userSession,
   './constants': constants,
   './helpers': helpers,
   './queueActions': queueActions,
@@ -338,6 +362,67 @@ test('round14: actual Pinia cold FM creation shares startup and commits the regi
     assert.equal(store.personalFmBuffer[0].id, 'new');
   } finally {
     resolve([]);
+    fetchPersonalFm = async () => [];
+  }
+});
+
+test('opening or switching a queue records per-account usage and persists it with queue meta', () => {
+  const { store, writes } = setup();
+  store.setPlaybackQueueWithOptions([song('a')], 0, {
+    queueId: 'queue:playlist:1',
+    type: 'playlist',
+    title: '歌单',
+  });
+  const queue = store.getQueueById('queue:playlist:1');
+  // 匿名账号（"0"）在打开队列时即获得一条使用记录
+  const firstUsage = queue.usageByAccount?.['0'];
+  assert.ok(firstUsage > 0);
+  store.setActiveQueue('queue:playlist:1');
+  assert.ok(queue.usageByAccount['0'] > firstUsage);
+  // 使用记录随队列 meta 一起落库，供“最近常听”按账号过滤
+  const metaWrite = writes.filter((w) => w.method === 'updatePlaybackQueueMeta').at(-1);
+  assert.equal(metaWrite.args.queue.usageByAccount['0'], queue.usageByAccount['0']);
+});
+
+test('removing or clearing the FM queue also clears the FM session sync state', async () => {
+  const { store } = setup();
+  const oldState = { scope: 'old', markList: 'mark-old', syncPoint: 12, likedHashes: ['a'] };
+  const snapshot = () => JSON.parse(JSON.stringify(store.personalFmSync));
+  const sent = [];
+  const sessionUser = { isLoggedIn: false, accountRevision: 0, info: null };
+  fetchPersonalFm = async (params) => {
+    sent.push(params);
+    return [];
+  };
+  try {
+    // 两种操作都会推进 FM 会话世代：下一次请求按当前身份拿到全新状态，
+    // 旧会话的 mark_list / sync_point / 红心不再回传
+    const expectFreshState = async () => {
+      await store.fetchPersonalFmSongs({ action: 'login', remain_songcnt: 0 });
+      const login = sent.at(-1);
+      assert.equal(login.mark_list, undefined);
+      assert.equal(login.new_sync_point, undefined);
+      assert.equal(login.hash_like_list, undefined);
+      assert.deepEqual(snapshot(), {
+        scope: personalFmSync.resolvePersonalFmSyncScope(sessionUser, store.personalFmSessionEpoch),
+        markList: '',
+        syncPoint: 0,
+        likedHashes: [],
+      });
+    };
+
+    const previousEpoch = store.personalFmSessionEpoch;
+    store.personalFmSync = oldState;
+    store.removePersonalFmQueue();
+    assert.equal(store.personalFmSessionEpoch, previousEpoch + 1);
+    await expectFreshState();
+
+    store.ensurePlaybackQueue(PERSONAL_FM_QUEUE_ID);
+    store.personalFmSync = oldState;
+    store.clearPlaybackQueue(PERSONAL_FM_QUEUE_ID);
+    assert.equal(store.personalFmSessionEpoch, previousEpoch + 2);
+    await expectFreshState();
+  } finally {
     fetchPersonalFm = async () => [];
   }
 });

@@ -22,6 +22,13 @@ new Function(
     format: 'cjs',
   }).code,
 )(sessionModule, sessionModule.exports);
+// 统计快照计算为无外部依赖的纯函数模块，注入真实实现以响应页面 setup 的依赖。
+const historyStatsModule = { exports: {} };
+new Function(
+  'module',
+  'exports',
+  transformSync(read('../src/shared/historyStats.ts'), { loader: 'ts', format: 'cjs' }).code,
+)(historyStatsModule, historyStatsModule.exports);
 
 function fixture(t) {
   const callbacks = [],
@@ -49,6 +56,7 @@ function fixture(t) {
     },
   });
   const dependencies = {
+    '../../shared/historyStats': historyStatsModule.exports,
     vue: {
       ...vue,
       ...Object.fromEntries(
@@ -59,6 +67,25 @@ function fixture(t) {
       ),
     },
     'vue-router': { useRoute: () => route },
+    // 列表页多了「双击 tab 回顶」，测试里不需要真实的滚动容器。
+    '@/composables/useTabDoubleClickTop': {
+      useTabDoubleClickTop: () => ({ onTabPointerDown() {}, onTabDoubleClick() {} }),
+    },
+    // 历史页读续播记录，这里只给一个空记录源。
+    '@/stores/player/resume': {
+      // 归属过滤：真实实现会静音刚删掉的续播卡，这里给等价的最小实现。
+      activeResumeClaim: (state, fromQueues) => state?.resumeClaim ?? fromQueues ?? null,
+      RESUME_SCOPE_LABEL: {
+        audiobook: '有声',
+        album: '专辑',
+        artist: '歌手',
+        playlist: '歌单',
+      },
+      resumeRecordForScope: () => undefined,
+      resumeRecordOfTrack: () => undefined,
+      resumeTrackRecords: () => [],
+    },
+
     '@/stores/historyStore': { useHistoryStore: () => history },
     '@/stores/user': { useUserStore: () => user },
     ...Object.fromEntries(
@@ -76,6 +103,13 @@ function fixture(t) {
     '@/utils/playback': {},
     '@/utils/songList': { sortSongs: (songs) => songs, filterSongsByQuery: (songs) => songs },
     '@/utils/share': {},
+    '@/utils/historyStatsShare': {},
+    '@/composables/useHistoryStatsShare': {
+      createHistoryStatsShare: () => ({
+        sharingStats: vue.ref(false),
+        handleShareStats: async () => {},
+      }),
+    },
     '@/composables/useStickyTabsLayout': { useStickyTabsLayout: () => ({}) },
     '@/composables/useRouteTabs': {
       useRouteTabs: () => ({ state: { tab: vue.ref('songs') }, select: async () => {} }),

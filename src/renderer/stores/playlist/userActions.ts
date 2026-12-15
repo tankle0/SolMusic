@@ -2,7 +2,12 @@ import { addPlaylist, deletePlaylist, getUserPlaylists } from '@/api/playlist';
 import type { PlaylistMeta } from '@/models/playlist';
 import logger from '@/utils/logger';
 import { mapPlaylistMeta } from '@/utils/mappers';
-import { getPlaylistIdentityValues, includesPlaylistIdentity } from './helpers';
+import {
+  canRemoveSongsFromPlaylist,
+  getPlaylistIdentityValues,
+  includesPlaylistIdentity,
+  matchesFavoriteEntry,
+} from './helpers';
 import { captureCollectionScope } from './accountScope';
 
 const userPlaylistsRequests = new WeakMap<
@@ -40,6 +45,16 @@ export const userActions = {
     if (!currentUserId) return false;
     const matched = this.findPlaylistByIdentity(listId);
     return !!matched && matched.listCreateUserid === currentUserId && matched.source !== 2;
+  },
+  /**
+   * 这个歌单里的歌能不能删（与「能不能改歌单信息」分开判定，见 helpers.canRemoveSongsFromPlaylist）。
+   */
+  canManagePlaylistSongs(
+    this: UserActionsStoreShape,
+    listId: string | number | null | undefined,
+    currentUserId?: number,
+  ) {
+    return canRemoveSongsFromPlaylist(this.findPlaylistByIdentity(listId), currentUserId);
   },
   getCreatedPlaylists(this: UserActionsStoreShape, currentUserId?: number) {
     if (!currentUserId) return [] as PlaylistMeta[];
@@ -244,7 +259,11 @@ export const userActions = {
     }
     return false;
   },
-  async unfavoriteAlbum(this: UserActionsStoreShape, albumId: string | number) {
+  async unfavoriteAlbum(
+    this: UserActionsStoreShape,
+    albumId: string | number,
+    options: { refresh?: boolean } = {},
+  ) {
     const isCurrent = captureCollectionScope(this);
     try {
       const targetId = String(albumId);
@@ -255,7 +274,9 @@ export const userActions = {
       if (!listId) return false;
       const res = await deletePlaylist(listId);
       if (isCurrent() && res && typeof res === 'object' && 'status' in res && res.status === 1) {
-        await this.fetchUserPlaylists();
+        // 批量调用方传 refresh:false，循环结束后自己统一刷新一次，
+        // 免得 N 张专辑打出 N 次完整列表请求。
+        if (options.refresh !== false) await this.fetchUserPlaylists();
         return isCurrent();
       }
     } catch (e) {
@@ -273,21 +294,8 @@ export const userActions = {
       const target = this.userPlaylists.find((playlist) => {
         if (playlist.source === 2) return false;
         if (currentUserId && playlist.listCreateUserid === currentUserId) return false;
-        const localId = String(playlist.listid ?? playlist.id);
-        const originalId = String(playlist.listCreateGid ?? playlist.globalCollectionId ?? '');
-        const originalListId = String(playlist.listCreateListid ?? '');
-        const currentIds = [
-          String(meta.id),
-          String(meta.listid ?? ''),
-          String(meta.listCreateListid ?? ''),
-          String(meta.listCreateGid ?? ''),
-          String(meta.globalCollectionId ?? ''),
-        ];
-        return (
-          currentIds.includes(localId) ||
-          (originalId && currentIds.includes(originalId)) ||
-          (originalListId && currentIds.includes(originalListId))
-        );
+        // 与详情页 isFavoritePlaylist 共用同一匹配规则（见 matchesFavoriteEntry）。
+        return matchesFavoriteEntry(playlist, meta);
       });
 
       const listId = target?.listid ?? target?.id;

@@ -2,11 +2,19 @@ import { contextBridge, ipcRenderer, webFrame, webUtils } from 'electron';
 import { pluginResourcesNative, managePluginGrants } from './pluginResources';
 import log from 'electron-log/renderer';
 import type { ApiServerStatus } from '../shared/apiServer';
-import type { AppInfoResult, UpdateDownloadResult, UpdateState } from '../shared/app';
+import type {
+  AppInfoResult,
+  StartupNetworkStatus,
+  UpdateDownloadResult,
+  UpdateState,
+} from '../shared/app';
 import type { PlayMode } from '../shared/playback';
 import type { PlayerRuntimeSession, PlayerSessionRestore } from '../shared/playerSession';
 import type { TrackTransitionPlaybackInfo } from '../shared/trackTransition';
+import type { MediaCapabilitiesInfo } from '../shared/mediaCapabilities';
 import type { TaskbarLyricSettings, TaskbarLyricState } from '../shared/taskbar';
+import type { WallpaperSettings, WallpaperState } from '../shared/wallpaper';
+import type { BootInfo } from '../shared/system';
 import type { SleepTimerAction, SleepTimerActionResult } from '../shared/sleepTimer';
 import type {
   PluginGlobalShortcutRegistrationPayload,
@@ -26,10 +34,12 @@ import type {
 } from '../shared/desktopLyric';
 import { isWaylandWindowingBackend } from '../shared/windowing';
 import type {
+  NowPlayingBroadcastPatch,
   NowPlayingCommand,
   NowPlayingSnapshot,
   NowPlayingSnapshotPatch,
 } from '../shared/nowPlaying';
+import { DEFAULT_NOW_PLAYING_APPEARANCE, DEFAULT_NOW_PLAYING_LYRIC } from '../shared/nowPlaying';
 import type {
   MiniPlayerCommand,
   MiniPlayerSnapshot,
@@ -41,6 +51,8 @@ import type {
   DownloadCommunityAudioEffectResult,
   DspProviderRecord,
   ImportImpulseResponseResult,
+  ResolveCommunityEffectDurationRequest,
+  ResolveCommunityEffectDurationResult,
   SpatialAudioEffectEntry,
 } from '../shared/audio';
 import type {
@@ -128,6 +140,7 @@ import type {
   PluginSetSafeModeResult,
   PluginSqliteCloseResult,
   PluginSqliteDeleteResult,
+  PluginSqliteChangedEvent,
   PluginSqliteExecResult,
   PluginSqliteListResult,
   PluginSqliteOpenOptions,
@@ -167,8 +180,12 @@ import type {
 } from '../shared/plugins';
 import type {
   StorageAppendQueueItemsPayload,
+  StorageHistoryAccountPayload,
+  StorageHistoryAddListenTimePayload,
+  StorageHistoryAddListenTimeResult,
   StorageHistoryEntry,
   StorageHistoryGetEntriesPayload,
+  StorageHistoryListenTotalResult,
   StorageHistoryRecordPlayPayload,
   StorageHistoryRemoveEntriesPayload,
   StoragePlaybackSnapshot,
@@ -375,10 +392,17 @@ contextBridge.exposeInMainWorld('electron', {
       ipcRenderer.on('app:open-settings', listener);
       return () => ipcRenderer.removeListener('app:open-settings', listener);
     },
+    getStartupNetworkStatus: () =>
+      ipcRenderer.invoke('app:get-startup-network-status') as Promise<StartupNetworkStatus>,
+  },
+  system: {
+    getBootInfo: () => ipcRenderer.invoke('system:get-boot-info') as Promise<BootInfo>,
   },
   share: {
     copy: (text: string) => ipcRenderer.invoke('share:copy', text) as Promise<boolean>,
     readClipboard: () => ipcRenderer.invoke('share:read-clipboard') as Promise<string>,
+    copyImageToClipboard: (dataUrl: string) =>
+      ipcRenderer.invoke('share:copy-image-to-clipboard', dataUrl) as Promise<boolean>,
     captureRectToClipboard: (rect: ShareCaptureRect) =>
       invokeWithPlainPayload<boolean>('share:capture-rect-to-clipboard', rect),
     onOpen: (func: (target: ShareTarget) => void) => {
@@ -400,6 +424,11 @@ contextBridge.exposeInMainWorld('electron', {
     downloadCommunityAudioEffect: (payload: DownloadCommunityAudioEffectRequest) =>
       invokeWithPlainPayload<DownloadCommunityAudioEffectResult>(
         'audio:download-community-audio-effect',
+        payload,
+      ),
+    resolveCommunityEffectDuration: (payload: ResolveCommunityEffectDurationRequest) =>
+      invokeWithPlainPayload<ResolveCommunityEffectDurationResult>(
+        'audio:resolve-community-effect-duration',
         payload,
       ),
     deleteAudioEffect: (filePath: string) =>
@@ -610,10 +639,92 @@ contextBridge.exposeInMainWorld('electron', {
     syncSnapshot: (payload: NowPlayingSnapshotPatch) =>
       sendWithPlainPayload('now-playing:sync-snapshot', payload),
     onSnapshot: (func: (snapshot: NowPlayingSnapshot) => void) => {
-      const listener = (_event: Electron.IpcRendererEvent, snapshotPayload: NowPlayingSnapshot) =>
-        func(snapshotPayload);
+      // 主进程广播的是增量 patch（未变化部分省略），此处合并为完整快照再回调，
+      // 上层（插件 API 等）保持接收全量快照的既有语义。
+      // 约定：patch.lyric.lines === undefined 表示行数组未变，沿用上次接收值。
+      let merged: NowPlayingSnapshot | null = null;
+      let active = true;
+      const pendingPatches: NowPlayingBroadcastPatch[] = [];
+      let loadingFull = false;
+      const mergePatch = (
+        base: NowPlayingSnapshot,
+        patch: NowPlayingBroadcastPatch,
+      ): NowPlayingSnapshot => ({
+        playback: patch.playback !== undefined ? patch.playback : base.playback,
+        lyric:
+          patch.lyric !== undefined
+            ? {
+                ...base.lyric,
+                ...patch.lyric,
+                ...(patch.lyric.lines === undefined ? { lines: base.lyric.lines } : {}),
+              }
+            : base.lyric,
+        appearance: patch.appearance !== undefined ? patch.appearance : base.appearance,
+        updatedAt: Date.now(),
+      });
+      const flushPending = () => {
+        if (!active || !merged) return;
+        while (pendingPatches.length > 0) merged = mergePatch(merged, pendingPatches.shift()!);
+        func(merged);
+      };
+      // 订阅晚于播放开始时，首条可能只是增量 patch；先取一次全量做基线，
+      // 期间到达的 patch 排队后按顺序合并，避免 patch 被当成完整快照。
+      const loadFullSnapshot = () => {
+        if (loadingFull || merged) return;
+        loadingFull = true;
+        void ipcRenderer
+          .invoke('now-playing:get-snapshot')
+          .then((snapshot: NowPlayingSnapshot) => {
+            loadingFull = false;
+            if (!active || merged) return;
+            // 全量基线可能已经包含排队 patch 的状态；丢弃更旧的 patch，
+            // 避免先回放旧值再被后续 patch 纠正造成短暂回退。
+            for (let index = pendingPatches.length - 1; index >= 0; index -= 1) {
+              if ((pendingPatches[index].updatedAt ?? 0) < snapshot.updatedAt) {
+                pendingPatches.splice(index, 1);
+              }
+            }
+            merged = snapshot;
+            flushPending();
+          })
+          .catch(() => {
+            loadingFull = false;
+            if (!active || merged) return;
+            merged = {
+              playback: null,
+              lyric: { ...DEFAULT_NOW_PLAYING_LYRIC },
+              appearance: { ...DEFAULT_NOW_PLAYING_APPEARANCE },
+              updatedAt: Date.now(),
+            };
+            flushPending();
+          });
+      };
+      const listener = (_event: Electron.IpcRendererEvent, patch: NowPlayingBroadcastPatch) => {
+        if (!active) return;
+        if (merged) {
+          merged = mergePatch(merged, patch);
+          func(merged);
+          return;
+        }
+        const isFullSnapshot =
+          typeof (patch as Partial<NowPlayingSnapshot>).updatedAt === 'number' &&
+          patch.appearance !== undefined &&
+          patch.lyric?.lines !== undefined &&
+          Object.prototype.hasOwnProperty.call(patch, 'playback');
+        if (isFullSnapshot) {
+          merged = patch as NowPlayingSnapshot;
+          pendingPatches.length = 0;
+          func(merged);
+          return;
+        }
+        pendingPatches.push(patch);
+        loadFullSnapshot();
+      };
       ipcRenderer.on('now-playing:snapshot', listener);
-      return () => ipcRenderer.removeListener('now-playing:snapshot', listener);
+      return () => {
+        active = false;
+        ipcRenderer.removeListener('now-playing:snapshot', listener);
+      };
     },
     command: (command: NowPlayingCommand) => ipcRenderer.send('now-playing:command', command),
     invokeCommand: (command: NowPlayingCommand) =>
@@ -625,13 +736,30 @@ contextBridge.exposeInMainWorld('electron', {
       return () => ipcRenderer.removeListener('now-playing:command', listener);
     },
   },
+  wallpaper: {
+    getState: () => invokeWithPlainPayload<WallpaperState>('wallpaper:get-state'),
+    setEnabled: (enabled: boolean) =>
+      invokeWithPlainPayload<WallpaperState>('wallpaper:set-enabled', enabled),
+    setSettings: (settings: Partial<WallpaperSettings>) =>
+      invokeWithPlainPayload<WallpaperState>('wallpaper:set-settings', settings),
+    reportPluginFrameSupport: (supported: boolean) =>
+      invokeWithPlainPayload<null>('wallpaper:plugin-frame-support', supported),
+    onStateChange: (callback: (state: WallpaperState) => void) => {
+      const listener = (_event: Electron.IpcRendererEvent, state: WallpaperState) =>
+        callback(state);
+      ipcRenderer.on('wallpaper:state', listener);
+      return () => ipcRenderer.removeListener('wallpaper:state', listener);
+    },
+  },
   taskbarLyric: {
     getState: () => invokeWithPlainPayload<TaskbarLyricState>('taskbar-player:get-state'),
     setEnabled: (enabled: boolean) =>
       invokeWithPlainPayload<TaskbarLyricState>('taskbar-player:set-enabled', enabled),
     setSettings: (settings: Partial<TaskbarLyricSettings>) =>
       invokeWithPlainPayload<TaskbarLyricState>('taskbar-player:set-settings', settings),
-    setContentWidth: (width: number) => ipcRenderer.send('taskbar-player:content-width', width),
+    setContentWidth: (width: number, align?: 'start' | 'center', left?: number) =>
+      ipcRenderer.send('taskbar-player:content-width', { width, align, left }),
+    setBlank: (blank: boolean) => ipcRenderer.send('taskbar-player:content-blank', blank),
     showMain: () => ipcRenderer.send('taskbar-player:show-main'),
     onStateChange: (callback: (state: TaskbarLyricState) => void) => {
       const listener = (_event: Electron.IpcRendererEvent, state: TaskbarLyricState) =>
@@ -859,6 +987,7 @@ contextBridge.exposeInMainWorld('electron', {
         generation?: number;
         startTime?: number;
         transition?: TrackTransitionPlaybackInfo;
+        capabilities?: MediaCapabilitiesInfo;
       }) => void,
     ) => {
       const listener = (
@@ -870,6 +999,7 @@ contextBridge.exposeInMainWorld('electron', {
           generation?: number;
           startTime?: number;
           transition?: TrackTransitionPlaybackInfo;
+          capabilities?: MediaCapabilitiesInfo;
         },
       ) => func(payload);
       ipcRenderer.on('player:file-loaded', listener);
@@ -1606,6 +1736,18 @@ contextBridge.exposeInMainWorld('electron', {
           pluginId,
           name,
         ) as Promise<PluginSqliteDeleteResult>,
+      // 监听任意窗口里本插件数据库的写入：插件可据此在自己的多个窗口之间同步状态。
+      onChanged: (listener: (event: PluginSqliteChangedEvent) => void) => {
+        const wrapped = (_event: Electron.IpcRendererEvent, payload: PluginSqliteChangedEvent) => {
+          if (!payload || typeof payload !== 'object') return;
+          listener({
+            pluginId: String(payload.pluginId || ''),
+            databaseId: String(payload.databaseId || ''),
+          });
+        };
+        ipcRenderer.on('plugins:sqlite:changed', wrapped);
+        return () => ipcRenderer.removeListener('plugins:sqlite:changed', wrapped);
+      },
     },
     storage: {
       get: <T = unknown>(pluginId: string, key: string) =>
@@ -1673,9 +1815,22 @@ contextBridge.exposeInMainWorld('electron', {
       invokeWithPlainPayload<StorageHistoryEntry[]>('storage:history:get-entries', payload ?? {}),
     recordHistoryPlay: (payload: StorageHistoryRecordPlayPayload) =>
       invokeWithPlainPayload<StorageHistoryEntry | null>('storage:history:record-play', payload),
+    addHistoryListenTime: (payload: StorageHistoryAddListenTimePayload) =>
+      invokeWithPlainPayload<StorageHistoryAddListenTimeResult>(
+        'storage:history:add-listen-time',
+        payload,
+      ),
+    getHistoryListenTotal: (payload?: StorageHistoryAccountPayload) =>
+      invokeWithPlainPayload<StorageHistoryListenTotalResult>(
+        'storage:history:get-listen-total',
+        payload ?? {},
+      ),
     removeHistoryEntries: (payload: StorageHistoryRemoveEntriesPayload) =>
       invokeWithPlainPayload<StorageResetResult>('storage:history:remove-entries', payload),
-    clearHistory: () => ipcRenderer.invoke('storage:history:clear') as Promise<StorageResetResult>,
+    clearHistory: (payload?: StorageHistoryAccountPayload) =>
+      invokeWithPlainPayload<StorageResetResult>('storage:history:clear', payload ?? {}),
+    adoptHistoryLegacy: (payload: StorageHistoryAccountPayload) =>
+      invokeWithPlainPayload<StorageResetResult>('storage:history:adopt-legacy', payload),
     getKv: <T = unknown>(key: string) =>
       ipcRenderer.invoke('storage:kv:get', key) as Promise<T | null>,
     setKv: (key: string, value: unknown) =>
@@ -1829,6 +1984,16 @@ ipcRenderer.on('window-background:changed', () => {
   syncWindowZoomGeometry();
   window.requestAnimationFrame(syncWindowZoomGeometry);
 });
-controlsOverlay?.addEventListener('geometrychange', syncWindowZoomGeometry);
-window.addEventListener('resize', syncWindowZoomGeometry);
+let syncGeometryFrame = 0;
+// 拖拽缩放期间 resize/geometrychange 每帧触发，rAF 合帧避免每帧重复
+// 读取 WCO 矩形并写 CSS 变量（读写交错会造成布局抖动）
+const scheduleWindowZoomGeometrySync = () => {
+  if (syncGeometryFrame) return;
+  syncGeometryFrame = requestAnimationFrame(() => {
+    syncGeometryFrame = 0;
+    syncWindowZoomGeometry();
+  });
+};
+controlsOverlay?.addEventListener('geometrychange', scheduleWindowZoomGeometrySync);
+window.addEventListener('resize', scheduleWindowZoomGeometrySync);
 window.addEventListener('DOMContentLoaded', syncWindowZoomGeometry, { once: true });

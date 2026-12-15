@@ -1,4 +1,5 @@
 import * as embeddedTags from '../src/shared/embeddedMetadata.ts';
+import * as searchHighlight from '../src/shared/searchHighlight.ts';
 import { userIdentity } from './helpers/user-identity.mjs';
 import { userSessionWatch } from './helpers/user-session.mjs';
 import assert from 'node:assert/strict';
@@ -29,6 +30,7 @@ const constants = compile('../src/renderer/stores/playlist/constants.ts');
 const songUtils = compile('../src/renderer/utils/song.ts');
 const helpers = compile('../src/renderer/stores/playlist/helpers.ts', {
   '../../../shared/embeddedMetadata': embeddedTags,
+  '../../../shared/searchHighlight': searchHighlight,
   vue,
   '@/utils/song': songUtils,
   './constants': constants,
@@ -44,7 +46,14 @@ const track = (id) => ({
 });
 const playlists = () => [
   { id: '12', listid: 12, name: '我喜欢的音乐', count: 0, listCreateUserid: 7 },
-  { id: '13', listid: 13, name: '普通歌单', count: 0, listCreateUserid: 8 },
+  {
+    id: '13',
+    listid: 13,
+    name: '普通歌单',
+    count: 0,
+    listCreateUserid: 8,
+    globalCollectionId: 'collection_3_8_13_0',
+  },
   { id: '14', listid: 14, name: '专辑', count: 0, source: 2 },
 ];
 const page = (songs) => ({ status: 1, data: { songs } });
@@ -101,12 +110,19 @@ function setup(overrides = {}) {
       usePlaylistCoversStore: () => ({ updateFromPages: async () => {} }),
     },
     '@/utils/song': songUtils,
+    '@/plugins/favorites': {
+      isPluginCustomSong: () => false,
+      pluginFavoriteStateForSong: () => ({ favorite: false }),
+      setPluginFavoriteForSong: async () => false,
+    },
     './constants': constants,
   });
   const { userActions } = compile('../src/renderer/stores/playlist/userActions.ts', dependencies);
   const { usePlaylistStore } = compile('../src/renderer/stores/playlist/store.ts', {
     vue,
     pinia,
+    '@/stores/user': { useUserStore: () => user },
+    '@/utils/userSession': compile('../src/renderer/utils/userSession.ts'),
     './constants': constants,
     './helpers': helpers,
     './favoritesActions': { favoritesActions },
@@ -477,7 +493,9 @@ const mutations = [
   ['favoritePlaylist', [{ id: 99, name: 'other', listCreateUserid: 99 }, 7], false],
   ['favoriteAlbum', [{ id: 99, name: 'album' }], false],
   ['unfavoriteAlbum', [14], false],
-  ['unfavoritePlaylist', [{ id: 13 }, 7], false],
+  // meta 需与 fixture 的 gid 一致：收藏匹配只认全局唯一身份，
+  // 这样用例才会真正走到 deletePlaylist 的迟到成功路径。
+  ['unfavoritePlaylist', [{ id: 13, globalCollectionId: 'collection_3_8_13_0' }, 7], false],
 ];
 for (const [method, args, result] of mutations) {
   test(`${method}: late success does not refresh or report success for a different session`, async () => {
@@ -497,6 +515,25 @@ for (const [method, args, result] of mutations) {
     assert.equal(refreshes, 0);
   });
 }
+
+test('unfavoriteAlbum: refresh:false 不逐条刷新，默认路径保持原有刷新', async () => {
+  let deletes = 0;
+  const { store } = setup({
+    deletePlaylist: async () => {
+      deletes += 1;
+      return { status: 1 };
+    },
+  });
+  let refreshes = 0;
+  store.fetchUserPlaylists = async () => {
+    refreshes += 1;
+  };
+  assert.equal(await store.unfavoriteAlbum(14, { refresh: false }), true);
+  assert.equal(deletes, 1);
+  assert.equal(refreshes, 0, '批量路径由调用方统一刷新');
+  assert.equal(await store.unfavoriteAlbum(14), true);
+  assert.equal(refreshes, 1, '单条路径照旧自动刷新');
+});
 
 test('creation discards its returned ID when the account changes while refreshing', async () => {
   const refresh = deferred();
@@ -647,6 +684,8 @@ test('Favorites refreshes account-bound tabs after same-user relogin', async () 
     'userStore',
     'resetFollowed',
     'resetVideos',
+    'albumCategoriesGeneration',
+    'albumCategories',
     'refreshFavorites',
     'loadActiveTabData',
     code,
@@ -657,6 +696,8 @@ test('Favorites refreshes account-bound tabs after same-user relogin', async () 
     userStore,
     () => events.push('followed'),
     () => events.push('videos'),
+    0,
+    { value: {} },
     () => events.push('favorites'),
     () => events.push('active'),
   );
@@ -699,15 +740,22 @@ for (const raw of [[], null]) {
 test('queue persistence excludes current-reader payloads from replace, append and reorder', () => {
   const previousWindow = globalThis.window;
   const writes = [];
-  globalThis.window = { electron: { storage: {
-    replacePlaybackQueue: (payload) => writes.push(payload.queue.songs),
-    appendPlaybackQueueItems: (payload) => writes.push(payload.songs),
-    reorderPlaybackQueueItems: (payload) => writes.push(payload.songs),
-  } } };
+  globalThis.window = {
+    electron: {
+      storage: {
+        replacePlaybackQueue: (payload) => writes.push(payload.queue.songs),
+        appendPlaybackQueueItems: (payload) => writes.push(payload.songs),
+        reorderPlaybackQueueItems: (payload) => writes.push(payload.songs),
+      },
+    },
+  };
   try {
     const { store } = setup();
     store.playbackStorageReady = true;
-    const current = { ...track(7), embeddedMetadata: { title: 'Native title', lyric: 'Native lyrics' } };
+    const current = {
+      ...track(7),
+      embeddedMetadata: { title: 'Native title', lyric: 'Native lyrics' },
+    };
     const queue = helpers.buildPlaybackQueueState({ queueId: 'runtime-test' }, []);
     queue.songs = [current];
     store.persistQueueToStorage(queue);

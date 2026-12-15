@@ -1,12 +1,13 @@
 import * as embeddedTags from '../src/shared/embeddedMetadata.ts';
 import assert from 'node:assert/strict';
+import { LYRIC_PAGE_INK, resolveLyricPageIsDark } from '../src/shared/lyricPageAppearance.ts';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { transformSync } from 'esbuild';
 import * as pinia from 'pinia';
 import * as offset from '../src/shared/lyricOffset.ts';
 import * as opencc from '../src/shared/opencc.ts';
-import { hasWordByWordTiming, normalizeLyricLinePayload } from '../src/shared/lyrics.ts';
+import { hasWordByWordTiming } from '../src/shared/lyrics.ts';
 
 function compile(file, mocks, window = {}) {
   const module = { exports: {} };
@@ -36,6 +37,14 @@ const { useLyricStore } = compile(
     '@/plugins/lyrics': {},
     '@/services/opencc': { convertLyricLinesForDisplay: async (lines) => lines },
     './theme': {},
+
+    './setting': {
+      resolveLyricPageIsDark,
+
+      useSettingStore: () => ({ lyricPageAppearanceMode: 'dark' }),
+
+      LYRIC_PAGE_INK,
+    },
     '../../shared/lyricOffset': offset,
     '../../shared/embeddedMetadata': embeddedTags,
     '../../shared/opencc': opencc,

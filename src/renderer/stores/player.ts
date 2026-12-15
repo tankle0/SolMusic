@@ -6,9 +6,11 @@ import { useSettingStore } from './setting';
 import { useToastStore } from './toast';
 import { useUserStore } from './user';
 import logger from '@/utils/logger';
+import { resolveAccountId } from '@/utils/userSession';
 import { normalizePlayerErrorPayload, PlayerEngine, type PlayerEngineEvents } from '@/utils/player';
 import type { Song } from '@/models/song';
 import type { PlayerErrorPayload } from '../../shared/playerError';
+import type { NowPlayingPlaybackPayload } from '../../shared/nowPlaying';
 import {
   createPlaybackClock,
   matchesPendingSeekTarget,
@@ -22,8 +24,26 @@ import {
   spatialAudioEffectOptions,
 } from '../../shared/audioEffectSupport';
 import { dspProviderRestorePatch } from '../../shared/dspProviderSettings';
+import { PLAYER_SESSION_KEYS } from '../../shared/playerSession';
 
 import { createPlayerState } from './player/state';
+import type { ResumeScopeKind, ResumeScopeMeta } from './player/resume';
+import {
+  activeResumeClaim,
+  clearQueueResumeOwnership,
+  dedupeAlbumAudiobookScopes,
+  forgetResumeScope,
+  pruneEmptyScopes,
+  pruneResumeAgainstHistory,
+  registerResumeScope,
+  rememberResumePosition,
+  resolveResumeEntry,
+  resumeClaimFromQueues,
+  swapResumeVaultOwner,
+  resumeOwnership,
+  resumeRecordForScope,
+  resolveResumePosition,
+} from './player/resume';
 import { capturePlayerSession, restorePlayerSession } from './player/session';
 import { createSleepTimer } from './player/sleepTimer';
 import { createPlaybackManager } from './player/playback';
@@ -32,6 +52,8 @@ import { createResolver } from './player/resolver';
 import { useSongQualityAccessStore } from './songQualityAccess';
 import { createHistoryManager } from './player/history';
 import { createListeningTimeManager } from './player/listeningTime';
+import { createListenHistory } from './player/listenHistory';
+import { useHistoryStore } from './historyStore';
 import { createDeviceManager } from './player/device';
 import { createSpatialAudioSupport } from './player/spatialAudioSupport';
 import { shouldShowPlaybackBuffering } from './player/progressStatus';
@@ -41,6 +63,14 @@ import {
   type PlayerEventName,
   type PlayerEventPayload,
 } from './player/events';
+import {
+  buildFavoriteViewEventKey,
+  favoriteExtensionsRevision,
+  resetPluginFavoriteExtensions,
+  resolveTrackFavoriteView,
+  setPluginFavoriteCurrentTrack,
+  setPluginFavoriteNoticeHandler,
+} from '@/plugins/favorites';
 import type { PlaybackSource, ResolvedAudioSource } from './player/types';
 import {
   buildMediaMeta,
@@ -73,11 +103,19 @@ export const usePlayerStore = defineStore(
   () => {
     const engine = new PlayerEngine();
     const state = reactive(createPlayerState());
+    // 只打开过、从没播放过的空桶不要留在续播卡里
+    pruneEmptyScopes(state);
     const playlistStore = usePlaylistStore();
     const settingStore = useSettingStore();
     const lyricStore = useLyricStore();
     const toastStore = useToastStore();
+    const userStore = useUserStore();
     watchPlaybackNoticeToasts(state, toastStore);
+    // 插件收藏操作的失败反馈统一走主程序 toast；注册表本身不依赖 store。
+    setPluginFavoriteNoticeHandler((message, warning) => {
+      if (warning) toastStore.warning(message);
+      else toastStore.info(message);
+    });
     let disposeRuntimeSessionSync: (() => void) | null = null;
     onScopeDispose(() => disposeRuntimeSessionSync?.());
     let resolveInitialization!: () => void;
@@ -93,6 +131,26 @@ export const usePlayerStore = defineStore(
     );
     const historyManager = createHistoryManager(state);
     const listeningTimeManager = createListeningTimeManager(state);
+    // 本地收听时长累计：与登录/远端上报无关，纯本地历史统计
+    const localListenHistory = createListenHistory({
+      now: () => performance.now(),
+      // 本地历史按账号隔离：计时起点与结算都绑定当时的账号
+      account: () => resolveAccountId(userStore),
+      blocked: () =>
+        !getPlaybackIsPlaying(state) ||
+        getPlaybackIsLoading(state) ||
+        state.awaitingTrackLoad ||
+        state.stallRecovering ||
+        state.nativeSeekActive ||
+        state.seekTargetTime !== null,
+      record: (song, listenedMs, account) =>
+        useHistoryStore().addListenTime(song, listenedMs, account),
+      onError: (error) => logger.warn('PlayerStore', 'Local listen time settle failed', error),
+    });
+    // 页面关闭前尽力结算最后一段；强退/崩溃由 60s 周期结算兜底
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('beforeunload', () => localListenHistory.stop());
+    }
 
     // 播放生命周期事件总线：随 store 单例创建，全程存活，供插件等订阅方感知播放事件
     const playerEvents = createPlayerEventBus();
@@ -109,10 +167,13 @@ export const usePlayerStore = defineStore(
       ...extra,
     });
     const emitPlayerEvent = (event: PlayerEventName, extra?: Partial<PlayerEventPayload>) => {
-      if (event === 'seek' || event === 'play' || event === 'pause')
+      if (event === 'seek' || event === 'play' || event === 'pause') {
         listeningTimeManager.resetPosition();
+        localListenHistory.resetPosition();
+      }
       if (event === 'trackchange' || event === 'ended' || event === 'error') {
         void listeningTimeManager.flush(event === 'ended' ? '完整播放' : '中断播放');
+        localListenHistory.flush();
       }
       playerEvents.emit(event, getPlayerEventPayload(event, extra));
     };
@@ -222,6 +283,55 @@ export const usePlayerStore = defineStore(
       () => state.currentTrackId,
       () => emitPlayerEvent('trackchange'),
     );
+    // 插件收藏注册表跟随当前曲目：切歌取消旧曲目的在途读取并预读新曲目。
+    watch(
+      () => state.currentTrackSnapshot,
+      (track) => setPluginFavoriteCurrentTrack(track ?? null),
+    );
+    // 账号切换只作废在途操作与旧账号缓存，插件提供方注册本身保留。
+    watch(
+      () => userStore.accountRevision,
+      () => {
+        // 本地历史按账号隔离：先把切换前已累计的时长结算给旧账号，
+        // 之后的时长继续按新账号累计，避免跨账号串号。
+        localListenHistory.flush();
+        // 续播桶同样按账号隔离：当前这份归档给旧账号，换上新账号的（或空桶起步）。
+        swapResumeVaultForAccount(resolveAccountId(userStore));
+        resetPluginFavoriteExtensions();
+      },
+    );
+    {
+      let lastFavoriteViewKey: string | null = null;
+      const emitFavoriteChangeIfNeeded = () => {
+        const view = resolveTrackFavoriteView(
+          state.currentTrackSnapshot ?? null,
+          (song) => playlistStore.isFavoriteSong(song),
+          playlistStore.favoritesLoaded,
+        );
+        // 去重键包含曲目身份：切到同收藏状态的另一首也需要通知订阅方。
+        const key = buildFavoriteViewEventKey(state.currentTrackSnapshot ?? null, view);
+        if (key === lastFavoriteViewKey) return;
+        lastFavoriteViewKey = key;
+        emitPlayerEvent('favoritechange', {
+          favorite: view.favorite,
+          favoriteAvailable: view.available,
+          favoriteKnown: view.known,
+          favoriteLoading: view.loading,
+          favoriteBusy: view.loading || view.busy,
+          favoriteError: view.error,
+        });
+      };
+      watch(
+        [
+          () => state.currentTrackId,
+          () => state.currentTrackSnapshot,
+          favoriteExtensionsRevision,
+          () => playlistStore.favorites,
+          () => playlistStore.favoritesLoaded,
+        ],
+        emitFavoriteChangeIfNeeded,
+      );
+    }
     watch(
       () => state.seekTimestamp,
       (next, prev) => {
@@ -728,6 +838,7 @@ export const usePlayerStore = defineStore(
       () => {
         void listeningTimeManager.flush('完整播放');
       },
+      () => localListenHistory.stop(),
     );
     let audioDeviceListListenerRegistered = false;
 
@@ -786,6 +897,20 @@ export const usePlayerStore = defineStore(
     );
     onScopeDispose(() => clearInterval(sleepTimerInterval));
 
+    // 续播位置的定时保存每秒一次，必须有人收：它的回收注册写在 setup 阶段，因为 init()
+    // 会跨多个 await，等落回里面时 Vue 已经没有活动 effect scope，那时调 onScopeDispose
+    // 只会打一条 warn、什么都不注册，定时器与 watch 都收不回来（node --test 里表现为
+    // 文件级 60s 超时）。setup 阶段注册的回收归 pinia 的 store scope 所有，store.$dispose()
+    // 与组件卸载都会执行到。
+    let resumeSaveTimer: ReturnType<typeof setInterval> | null = null;
+    let resumeSaveWatchStop: (() => void) | null = null;
+    onScopeDispose(() => {
+      if (resumeSaveTimer) clearInterval(resumeSaveTimer);
+      resumeSaveTimer = null;
+      resumeSaveWatchStop?.();
+      resumeSaveWatchStop = null;
+    });
+
     const toggleLyricView = (open?: boolean) => {
       state.isLyricViewOpen = open ?? !state.isLyricViewOpen;
     };
@@ -793,6 +918,40 @@ export const usePlayerStore = defineStore(
     // 切歌重入保护：防止极短音频 / 临近结尾 seek / 异常重复 EOF 等场景下
     // handlePlaybackEnded 在上一次切歌尚未完成时被再次触发，导致连续多次切换。
     let handlingPlaybackEnd = false;
+    // 记录线归属由起播时的认领决定（详情页点播 vs 其它入口），这里不再按队列前缀猜。
+    const currentResumeEntry = () =>
+      resolveResumeEntry(state, {
+        playMode: state.playMode,
+        albumId: state.currentTrackSnapshot?.albumId ?? null,
+        ...resumeOwnership(
+          state.currentTrackSnapshot ?? null,
+          state.currentSourceQueueId ?? playlistStore.activeQueueId,
+        ),
+        // 这次起播没带认领时用队列上的归属兜底：重启恢复出来的队列不会走起播那条路
+        claim: activeResumeClaim(
+          state,
+          resumeClaimFromQueues(
+            playlistStore.playbackQueues,
+            state.currentSourceQueueId ?? playlistStore.activeQueueId,
+          ),
+        ),
+      });
+    // 续播桶按账号换装：归档前把播放中的进度结算一笔进旧账号的桶，
+    // 对齐 localListenHistory.flush 的时序，别把最后一段丢给下一个账号。
+    const swapResumeVaultForAccount = (account: string) => {
+      swapResumeVaultOwner(state, account, () => {
+        const trackId = String(state.currentTrackId ?? '');
+        if (!trackId || !(state.duration > 0)) return;
+        rememberResumePosition(
+          state,
+          trackId,
+          state.currentTime,
+          state.duration,
+          currentResumeEntry(),
+          { title: state.currentTrackSnapshot?.title ?? state.currentTrackSnapshot?.name },
+        );
+      });
+    };
     const handlePlaybackEnded = async () => {
       if (handlingPlaybackEnd) return;
       handlingPlaybackEnd = true;
@@ -890,77 +1049,102 @@ export const usePlayerStore = defineStore(
         { flush: 'post' },
       );
       // 保存取消函数，以便在需要时清理订阅
-      const unsubscribeSettings = settingStore.$subscribe(() => {
-        const compatibilityChanged = settingStore.compatibilityMode !== snapshot.compatibilityMode;
-        const viperQualityChanged =
-          settingStore.viperQualityEnabled !== snapshot.viperQualityEnabled;
-        const qualityPolicyChanged = compatibilityChanged || viperQualityChanged;
-        const shouldRefresh =
-          (state.currentAudioQualityOverride === null &&
-            settingStore.defaultAudioQuality !== snapshot.defaultAudioQuality) ||
-          qualityPolicyChanged;
-        const shouldUpdateFade =
-          settingStore.volumeFade !== snapshot.volumeFade ||
-          settingStore.volumeFadeTime !== snapshot.volumeFadeTime;
-        const shouldUpdateGapless =
-          settingStore.effectiveTrackTransitionMode !== snapshot.trackTransitionMode ||
-          settingStore.fadeCrossSecs !== snapshot.fadeCrossSecs ||
-          settingStore.automixMatchTempo !== snapshot.automixMatchTempo;
-        const shouldUpdateOutputDevice =
-          settingStore.outputDevice !== snapshot.outputDevice ||
-          settingStore.exclusiveAudioDevice !== snapshot.exclusiveAudioDevice;
-        const shouldUpdateStallTimeout =
-          settingStore.playbackStallTimeout !== snapshot.playbackStallTimeout;
-        const shouldUpdateVolumeNormalization =
-          settingStore.volumeNormalization !== snapshot.volumeNormalization;
-        const shouldUpdateReferenceLufs =
-          settingStore.volumeNormalizationLufs !== snapshot.volumeNormalizationLufs;
-        snapshot = {
-          defaultAudioQuality: settingStore.defaultAudioQuality,
-          compatibilityMode: settingStore.compatibilityMode,
-          viperQualityEnabled: settingStore.viperQualityEnabled,
-          volumeFade: settingStore.volumeFade,
-          volumeFadeTime: settingStore.volumeFadeTime,
-          trackTransitionMode: settingStore.effectiveTrackTransitionMode,
-          fadeCrossSecs: settingStore.fadeCrossSecs,
-          automixMatchTempo: settingStore.automixMatchTempo,
-          outputDevice: settingStore.outputDevice,
-          exclusiveAudioDevice: settingStore.exclusiveAudioDevice,
-          playbackStallTimeout: settingStore.playbackStallTimeout,
-          pauseOnOutputDeviceDisconnect: settingStore.pauseOnOutputDeviceDisconnect,
-          volumeNormalization: settingStore.volumeNormalization,
-          volumeNormalizationLufs: settingStore.volumeNormalizationLufs,
-        };
-        if (shouldRefresh) {
-          const refreshing =
-            state.audioSourceRefreshRequestSeq != null &&
-            state.audioSourceRefreshRequestSeq === state.playbackRequestSeq;
-          const requestedQuality =
-            state.currentAudioQualityOverride ?? settingStore.defaultAudioQuality;
-          const alreadyRequested =
-            refreshing &&
-            state.audioSourceRefreshQuality === requestedQuality &&
-            !qualityPolicyChanged;
-          if (!alreadyRequested) {
-            if (refreshing || getPlaybackIsLoading(state) || state.pendingSettingRefresh)
-              state.pendingSettingRefresh = true;
-            else void refreshCurrentTrack({ seamless: true });
+      // 显式 watch 播放相关的 14 个设置字段，替代对整个 settings 树的 $subscribe 深遍历
+      // （settings 是最大的持久化 store，任一字段突变都不应触发全树 traverse）
+      const unsubscribeSettings = watch(
+        () =>
+          [
+            settingStore.defaultAudioQuality,
+            settingStore.compatibilityMode,
+            settingStore.viperQualityEnabled,
+            settingStore.volumeFade,
+            settingStore.volumeFadeTime,
+            settingStore.effectiveTrackTransitionMode,
+            settingStore.fadeCrossSecs,
+            settingStore.automixMatchTempo,
+            settingStore.outputDevice,
+            settingStore.exclusiveAudioDevice,
+            settingStore.playbackStallTimeout,
+            settingStore.pauseOnOutputDeviceDisconnect,
+            settingStore.volumeNormalization,
+            settingStore.volumeNormalizationLufs,
+          ] as const,
+        () => {
+          const compatibilityChanged =
+            settingStore.compatibilityMode !== snapshot.compatibilityMode;
+          const viperQualityChanged =
+            settingStore.viperQualityEnabled !== snapshot.viperQualityEnabled;
+          const qualityPolicyChanged = compatibilityChanged || viperQualityChanged;
+          const shouldRefresh =
+            (state.currentAudioQualityOverride === null &&
+              settingStore.defaultAudioQuality !== snapshot.defaultAudioQuality) ||
+            qualityPolicyChanged;
+          const shouldUpdateFade =
+            settingStore.volumeFade !== snapshot.volumeFade ||
+            settingStore.volumeFadeTime !== snapshot.volumeFadeTime;
+          const shouldUpdateGapless =
+            settingStore.effectiveTrackTransitionMode !== snapshot.trackTransitionMode ||
+            settingStore.fadeCrossSecs !== snapshot.fadeCrossSecs ||
+            settingStore.automixMatchTempo !== snapshot.automixMatchTempo;
+          const shouldUpdateOutputDevice =
+            settingStore.outputDevice !== snapshot.outputDevice ||
+            settingStore.exclusiveAudioDevice !== snapshot.exclusiveAudioDevice;
+          const shouldUpdateStallTimeout =
+            settingStore.playbackStallTimeout !== snapshot.playbackStallTimeout;
+          const shouldUpdateVolumeNormalization =
+            settingStore.volumeNormalization !== snapshot.volumeNormalization;
+          const shouldUpdateReferenceLufs =
+            settingStore.volumeNormalizationLufs !== snapshot.volumeNormalizationLufs;
+          snapshot = {
+            defaultAudioQuality: settingStore.defaultAudioQuality,
+            compatibilityMode: settingStore.compatibilityMode,
+            viperQualityEnabled: settingStore.viperQualityEnabled,
+            volumeFade: settingStore.volumeFade,
+            volumeFadeTime: settingStore.volumeFadeTime,
+            trackTransitionMode: settingStore.effectiveTrackTransitionMode,
+            fadeCrossSecs: settingStore.fadeCrossSecs,
+            automixMatchTempo: settingStore.automixMatchTempo,
+            outputDevice: settingStore.outputDevice,
+            exclusiveAudioDevice: settingStore.exclusiveAudioDevice,
+            playbackStallTimeout: settingStore.playbackStallTimeout,
+            pauseOnOutputDeviceDisconnect: settingStore.pauseOnOutputDeviceDisconnect,
+            volumeNormalization: settingStore.volumeNormalization,
+            volumeNormalizationLufs: settingStore.volumeNormalizationLufs,
+          };
+          if (shouldRefresh) {
+            const refreshing =
+              state.audioSourceRefreshRequestSeq != null &&
+              state.audioSourceRefreshRequestSeq === state.playbackRequestSeq;
+            const requestedQuality =
+              state.currentAudioQualityOverride ?? settingStore.defaultAudioQuality;
+            const alreadyRequested =
+              refreshing &&
+              state.audioSourceRefreshQuality === requestedQuality &&
+              !qualityPolicyChanged;
+            if (!alreadyRequested) {
+              if (refreshing || getPlaybackIsLoading(state) || state.pendingSettingRefresh)
+                state.pendingSettingRefresh = true;
+              else void refreshCurrentTrack({ seamless: true });
+            }
           }
-        }
-        if (shouldUpdateFade && getPlaybackIsPlaying(state)) {
-          void audioManager.fadeVolume(state.volume, { durationMs: 120, respectUserVolume: false });
-        }
-        // Reprepare pending plans, but let a transition already rendering finish normally.
-        if (shouldUpdateGapless) playbackManager.invalidateGaplessForSettings();
-        if (shouldUpdateOutputDevice)
-          void deviceManager.applyOutputDevice(settingStore.outputDevice);
-        if (shouldUpdateStallTimeout)
-          engine.setStallTimeout(settingStore.playbackStallTimeout ?? 8);
-        if (shouldUpdateVolumeNormalization)
-          audioManager.setVolumeNormalization(settingStore.volumeNormalization);
-        if (shouldUpdateReferenceLufs)
-          audioManager.setReferenceLufs(settingStore.volumeNormalizationLufs);
-      });
+          if (shouldUpdateFade && getPlaybackIsPlaying(state)) {
+            void audioManager.fadeVolume(state.volume, {
+              durationMs: 120,
+              respectUserVolume: false,
+            });
+          }
+          // Reprepare pending plans, but let a transition already rendering finish normally.
+          if (shouldUpdateGapless) playbackManager.invalidateGaplessForSettings();
+          if (shouldUpdateOutputDevice)
+            void deviceManager.applyOutputDevice(settingStore.outputDevice);
+          if (shouldUpdateStallTimeout)
+            engine.setStallTimeout(settingStore.playbackStallTimeout ?? 8);
+          if (shouldUpdateVolumeNormalization)
+            audioManager.setVolumeNormalization(settingStore.volumeNormalization);
+          if (shouldUpdateReferenceLufs)
+            audioManager.setReferenceLufs(settingStore.volumeNormalizationLufs);
+        },
+      );
       // 返回清理函数
       return () => {
         unsubscribePauseOnDeviceDisconnect();
@@ -1100,6 +1284,27 @@ export const usePlayerStore = defineStore(
       state.nativeTrackSeq = null;
       state.supersededNativeTrackSeq = null;
       state.duration = targetTrack.duration || 0;
+      state.currentTime = resolveResumePosition(
+        state,
+        targetTrackId,
+        Number(targetTrack.duration) || 0,
+        resolveResumeEntry(state, {
+          playMode: state.playMode,
+          albumId: targetTrack.albumId ?? null,
+          ...resumeOwnership(
+            targetTrack,
+            state.currentSourceQueueId ?? playlistStore.activeQueueId,
+          ),
+          claim: activeResumeClaim(
+            state,
+            resumeClaimFromQueues(
+              playlistStore.playbackQueues,
+              state.currentSourceQueueId ?? playlistStore.activeQueueId,
+            ),
+          ),
+        }),
+      );
+      state.currentTimeUpdatedAt = Date.now();
       state.lastError = null;
       clearPlaybackNotice();
 
@@ -1114,7 +1319,39 @@ export const usePlayerStore = defineStore(
     };
 
     const init = async () => {
+      // 启动对齐续播桶归属：持久化里 live 字段属于上次关闭时的账号，
+      // 与本次登录账号不同就换装（调用点已保证 sqlitePersist 水合完成）。
+      swapResumeVaultForAccount(resolveAccountId(userStore));
       const initialRequestSeq = state.playbackRequestSeq;
+      // 长内容续播：播放中每秒记录一次进度，暂停时补记一次。
+      // 这里只负责创建；回收由 setup 阶段注册的 onScopeDispose 负责（见 resumeSaveTimer 声明处）。
+      if (!resumeSaveTimer) {
+        resumeSaveTimer = setInterval(() => {
+          if (!getPlaybackIsPlaying(state)) return;
+          const trackId = String(state.currentTrackId ?? '');
+          if (!trackId || !(state.duration > 0)) return;
+          const entry = currentResumeEntry();
+          rememberResumePosition(state, trackId, state.currentTime, state.duration, entry, {
+            title: state.currentTrackSnapshot?.title ?? state.currentTrackSnapshot?.name,
+          });
+        }, 1000);
+      }
+      if (!resumeSaveWatchStop) {
+        resumeSaveWatchStop = watch(
+          () => getPlaybackIsPlaying(state),
+          (playing) => {
+            if (playing) return;
+            const trackId = String(state.currentTrackId ?? '');
+            if (!trackId || !(state.duration > 0)) return;
+            const entry = currentResumeEntry();
+            rememberResumePosition(state, trackId, state.currentTime, state.duration, entry, {
+              title: state.currentTrackSnapshot?.title ?? state.currentTrackSnapshot?.name,
+            });
+          },
+        );
+      }
+      // 只打开过、从没播放过的空桶不要留在续播卡里
+      pruneEmptyScopes(state);
       let recoveredLiveSession = false;
       state.audioEffect = normalizeEffect(state.audioEffect);
       // 提前注册 MediaSession handlers，避免启动时丢失系统媒体控制事件
@@ -1183,27 +1420,47 @@ export const usePlayerStore = defineStore(
         }
       }
       disposeRuntimeSessionSync?.();
+      // 会话同步标量化：全部 SESSION 字段（playerSession.ts 的 PLAYER_SESSION_KEYS）
+      // 与队列状态均为整体替换更新，引用/标量浅比较即可覆盖原 deep traverse 的触发面，
+      // 避免对含整个队列数组的 session 做深度遍历，以及队列引用变化时
+      // 每次都全队列 JSON 序列化 + IPC。
       disposeRuntimeSessionSync = watch(
-        () => ({
-          session: capturePlayerSession(
-            state,
-            playlistStore.getQueueById(state.currentSourceQueueId),
-          ),
-          ready: state.playbackIntent.phase === 'ready' && !state.awaitingTrackLoad,
-        }),
-        ({ session, ready }) => {
+        () => {
+          const queue = playlistStore.getQueueById(state.currentSourceQueueId);
+          return [
+            // 直接派生自共享键表，避免手写副本随 PLAYER_SESSION_KEYS 演进而漂移。
+            ...PLAYER_SESSION_KEYS.map((key) => state[key]),
+            queue,
+            queue?.playbackRevision,
+            queue?.currentTrackId,
+            queue?.updatedAt,
+            state.playbackIntent.phase,
+            state.awaitingTrackLoad,
+          ];
+        },
+        () => {
           const bridge = window.electron?.player;
+          const ready = state.playbackIntent.phase === 'ready' && !state.awaitingTrackLoad;
           let request: Promise<void> | undefined;
           if (!state.currentTrackId) {
             request = bridge?.syncRuntimeSession?.(null);
           } else if (ready && state.nativeTrackSeq && state.currentAudioUrl) {
-            request = bridge?.syncRuntimeSession?.(JSON.parse(JSON.stringify(session)));
+            request = bridge?.syncRuntimeSession?.(
+              JSON.parse(
+                JSON.stringify(
+                  capturePlayerSession(
+                    state,
+                    playlistStore.getQueueById(state.currentSourceQueueId),
+                  ),
+                ),
+              ),
+            );
           }
           void request?.catch((error) =>
             logger.warn('Player', 'Failed to sync live playback session', error),
           );
         },
-        { deep: true, immediate: true },
+        { immediate: true },
       );
       audioManager.setVolume(state.volume);
       engine.setPlaybackRate(state.playbackRate);
@@ -1291,6 +1548,11 @@ export const usePlayerStore = defineStore(
           state.currentTime = currentTime;
           state.currentTimeUpdatedAt = payload?.sampledAt ?? now;
           listeningTimeManager.tick();
+          localListenHistory.tick(
+            state.currentTrackSnapshot,
+            state.currentTime,
+            state.playbackRate,
+          );
           void playbackManager.prepareGaplessNext();
           if (now - lastEventTimeUpdate >= EVENT_TIMEUPDATE_MS) {
             lastEventTimeUpdate = now;
@@ -1358,16 +1620,27 @@ export const usePlayerStore = defineStore(
             typeof payload?.startTime === 'number' && Number.isFinite(payload.startTime)
               ? Math.max(0, payload.startTime)
               : 0;
+          const expectedPath =
+            state.currentPlaybackSource?.url ?? state.currentAudioUrl ?? undefined;
+          // 引擎能力上报独立于绑定语义：file-loaded 的 capabilities 是引擎对当前实际
+          // 加载源的事实，任何采纳路径都必须消费，否则直播流会被误判为普通进度。
+          const liveFromPayload = () => payload?.capabilities?.timelineKind === 'live';
+          const isCurrentSourceEvent = () =>
+            payloadSeq != null &&
+            Number(payloadSeq) === Number(state.nativeTrackSeq) &&
+            !!expectedPath &&
+            (!payload?.path || payload.path === expectedPath);
           if (
             playbackManager.activateGaplessPreparedTransition(
               payloadSeq,
               payloadStartTime,
               payload?.transition,
             )
-          )
+          ) {
+            // gapless commit 不经过 bindNativeTrackLoad，能力上报在此补消费
+            if (isCurrentSourceEvent()) state.isLiveStream = liveFromPayload();
             return;
-          const expectedPath =
-            state.currentPlaybackSource?.url ?? state.currentAudioUrl ?? undefined;
+          }
           if (
             state.awaitingTrackLoad &&
             (!expectedPath || (payload?.path && payload.path !== expectedPath))
@@ -1375,7 +1648,14 @@ export const usePlayerStore = defineStore(
             return;
           }
           // 新文件真正加载完成，解除切歌加载护栏，放行后续进度回报
-          if (!bindNativeTrackLoad(state, payloadSeq)) return;
+          if (!bindNativeTrackLoad(state, payloadSeq)) {
+            // 命令 ack 已完成绑定后到达的同源补充上报（如引擎迟到的真实事件）：
+            // 采信其能力上报；异源迟到事件仍按原样忽略。
+            if (isCurrentSourceEvent()) state.isLiveStream = liveFromPayload();
+            return;
+          }
+          // 直播流时间轴（HLS live）：无时长、不可 seek，恢复播放需重新解析
+          state.isLiveStream = liveFromPayload();
           void playbackManager.completeEmbeddedMetadata();
           state.playbackEnded = false;
           setEnginePlaybackStatus(state, 'loading');
@@ -1576,6 +1856,39 @@ export const usePlayerStore = defineStore(
       }
     };
 
+    // 只读镜像窗口用：把主窗口广播的播放快照写回本地状态，不触发任何播放动作
+    const applyNowPlayingMirror = (playback: NowPlayingPlaybackPayload | null) => {
+      if (!playback) {
+        state.currentTrackId = null;
+        state.currentTrackSnapshot = null;
+        state.duration = 0;
+        setEnginePlaybackStatus(state, 'idle', null);
+        return;
+      }
+      state.currentTrackId = playback.trackId || null;
+      // 镜像窗口没有音源：这里只留渲染要用的元信息，audioUrl 为空表示不可播。
+      state.currentTrackSnapshot = {
+        id: playback.trackId,
+        name: playback.title,
+        title: playback.title,
+        artist: playback.artist,
+        albumName: playback.album ?? '',
+        coverUrl: playback.coverUrl ?? '',
+        duration: playback.duration,
+        // 快照里的 trackId 就是主窗口的曲目标识，历史/收藏也按它认同一首；
+        // 歌词标识走 hash，与主窗口派生方式一致（nowPlaying/sync 用 track.hash 作为 lyricHash）。
+        mixSongId: playback.trackId,
+        hash: playback.lyricHash ?? '',
+        audioUrl: '',
+      };
+      state.currentTime = playback.currentTime;
+      state.currentTimeUpdatedAt = playback.updatedAt || Date.now();
+      state.duration = playback.duration;
+      state.playbackRate = playback.playbackRate || 1;
+      state.seekTimestamp = playback.seekTimestamp ?? 0;
+      setEnginePlaybackStatus(state, playback.isPlaying ? 'playing' : 'paused', playback.trackId);
+    };
+
     // Explicitly return state and actions to help TypeScript
     return {
       ...toRefs(state),
@@ -1645,6 +1958,31 @@ export const usePlayerStore = defineStore(
       setAutoNextSuppressed,
       onPlayerEvent: playerEvents.on,
       getPlayerEventPayload,
+      registerResumeScope: (kind: ResumeScopeKind, id: string, meta?: ResumeScopeMeta) =>
+        registerResumeScope(state, kind, id, meta),
+      forgetResumeScope: (kind: ResumeScopeKind, id: string) => {
+        forgetResumeScope(state, kind, id);
+        // 队列上记着同一桶的归属时一并摘掉并落库：否则同一队列的下一首起播会经
+        // queueResumeClaim 把刚删掉的桶原地重建，用户的删除只对当前一首生效。
+        clearQueueResumeOwnership(playlistStore.playbackQueues, kind, id, (queue) =>
+          playlistStore.persistQueueMetaToStorage(queue),
+        );
+      },
+      // 传给外部（PlaybackPlayerLike）时参数放宽成可选，内部再收敛成桶键
+      resumeRecordForScope: (scope: {
+        kind?: string;
+        id?: string | number | null;
+        trackId?: string | number | null;
+      }) =>
+        resumeRecordForScope(state, {
+          kind: (scope.kind ?? 'audiobook') as ResumeScopeKind,
+          id: String(scope.id ?? ''),
+          trackId: String(scope.trackId ?? ''),
+        }),
+      pruneResumeAgainstHistory: (trackIds: string[]) =>
+        pruneResumeAgainstHistory(state, new Set(trackIds)),
+      dedupeAlbumAudiobookScopes: () => dedupeAlbumAudiobookScopes(state),
+      applyNowPlayingMirror,
     };
   },
   {
@@ -1655,6 +1993,10 @@ export const usePlayerStore = defineStore(
         'playMode',
         'currentTrackId',
         'playbackRate',
+        'resumePositions',
+        'resumeScopes',
+        'resumeVault',
+        'resumeVaultOwner',
         'audioEffect',
         'equalizerGains',
       ],

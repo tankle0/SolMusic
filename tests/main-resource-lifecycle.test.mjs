@@ -36,6 +36,8 @@ function playerFixture(start, destroy = () => {}) {
         available = true;
         constructor() {
           super();
+          // mock 控制器须在构造时把实例交给测试驱动；类内捕获 this 是唯一时机
+          // eslint-disable-next-line @typescript-eslint/no-this-alias
           controller = this;
         }
         start() {
@@ -153,12 +155,19 @@ test('application shutdown waits for output resources and plugin processes befor
       './taskbarProgress',
       './taskbarMediaBar',
       './applicationMenu',
+      './editContextMenu',
       './diagnostics/memory',
       './share',
       './networkSettings',
+      './wallpaper',
     ].map((key) => [key, empty]),
   );
   Object.assign(mocks, {
+    // 启动时要恢复壁纸，退出时清理；这里只记一笔，不碰真实窗口。
+    './wallpaper': {
+      restoreWallpaper: async () => {},
+      cleanupWallpaper: async () => {},
+    },
     './outputs/outputRuntime': {
       shutdownOutputRuntime: () => {
         events.push('output cleanup');
@@ -170,6 +179,7 @@ test('application shutdown waits for output resources and plugin processes befor
       BrowserWindow: { getAllWindows: () => [] },
       dialog: {},
       globalShortcut: { unregisterAll() {} },
+      net: { isOnline: () => true },
     },
     './logger': {
       initLogger() {},
@@ -180,7 +190,13 @@ test('application shutdown waits for output resources and plugin processes befor
     },
     './eventLoopMonitor': { stopEventLoopMonitor() {} },
     './networkPolicy': { installNetworkPolicyLifecycle() {} },
-    './window': { getMainWindow: () => null },
+    './startupNetwork': {
+      checkStartupNetwork: async () => ({ status: 'ok' }),
+      trackStartupNetworkCheck() {},
+    },
+    './dohResolver': { checkDohConnectivity: async () => ({ ok: true }) },
+    './networkReachability': { probeTcpReachability: async () => true },
+    './window': { getMainWindow: () => null, waitForMainWindowReady: async () => {} },
     './share': { registerShareProtocol() {} },
     './ipc': { registerIpcHandlers() {} },
     './tray': { destroyTray() {} },

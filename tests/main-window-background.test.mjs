@@ -148,6 +148,20 @@ async function setup({
     '../windowBackgroundThrottling': throttling,
     './windowBackgroundThrottling': throttling,
     'node:os': { release: () => '25.0.0' },
+    // 窗口模块开始读 devtools 调试端口配置，测试里给默认值即可。
+    '../../shared/devTools': {
+      DEFAULT_DEVTOOLS_DEBUG_PORT: 9223,
+      MIN_DEVTOOLS_DEBUG_PORT: 1024,
+      MAX_DEVTOOLS_DEBUG_PORT: 65535,
+      parseDevToolsDebugPort: () => null,
+      normalizeDevToolsDebugPort: (value) => Number(value) || 9223,
+    },
+    '../shared/devTools': {
+      DEFAULT_DEVTOOLS_DEBUG_PORT: 9223,
+      parseDevToolsDebugPort: () => null,
+      normalizeDevToolsDebugPort: (value) => Number(value) || 9223,
+    },
+
     path: { join },
     electron: {
       ipcMain: new EventEmitter(),
@@ -191,6 +205,14 @@ async function setup({
     '../diagnostics/memory': { logMainMemory: async () => {} },
     '../windowSizing': { resolveMainWindowPlacement: () => ({ bounds: saved.windowState }) },
     '../../shared/windowing': { isWaylandWindowingBackend: () => false },
+    // devTools 只提供调试端口常量与归一化，本测试不覆盖其行为，给默认值桩即可
+    '../../shared/devTools': {
+      DEFAULT_DEVTOOLS_DEBUG_PORT: 9223,
+      MIN_DEVTOOLS_DEBUG_PORT: 1024,
+      MAX_DEVTOOLS_DEBUG_PORT: 65535,
+      normalizeDevToolsDebugPort: (value) => Number(value) || 9223,
+      parseDevToolsDebugPort: () => null,
+    },
     './state': {
       trackMainWindowState: (_win, options) => {
         stateOptions = options;
@@ -332,6 +354,49 @@ for (const entry of ['native', 'request']) {
     }
   });
 }
+
+for (const hideDockInBackground of [false, true]) {
+  for (const hideMenuBarInBackground of [false, true]) {
+    test(`hiding to background matches tray close: Dock hidden=${hideDockInBackground}, menu bar hidden=${hideMenuBarInBackground}`, async () => {
+      const e = await setup({ hideDockInBackground, hideMenuBarInBackground });
+      e.api.hideMainWindowToBackground();
+      assert.equal(e.win.isVisible(), false);
+      assert.equal(e.quitCalls, 0);
+      const hasHiddenIcon = hideDockInBackground || hideMenuBarInBackground;
+      assert.equal(e.background.isMacBackgroundMode(), hasHiddenIcon);
+      assert.deepEqual(e.events, [
+        'window:hide',
+        ...(hasHiddenIcon ? [`tray:${!hideMenuBarInBackground}`] : []),
+        ...(hideDockInBackground ? ['dock:hide'] : []),
+      ]);
+      e.events.length = 0;
+      await e.api.restoreWindow();
+      assert.equal(e.win.isVisible(), true);
+      assert.equal(e.background.isMacBackgroundMode(), false);
+      assert.equal(e.events.includes('dock:show'), hideDockInBackground);
+    });
+  }
+}
+
+test('hiding to background with exit behavior only hides the window', async () => {
+  const e = await setup({ behavior: 'exit' });
+  e.api.hideMainWindowToBackground();
+  assert.equal(e.win.isVisible(), false);
+  assert.equal(e.win.isDestroyed(), false);
+  assert.equal(e.quitCalls, 0);
+  assert.equal(e.background.isMacBackgroundMode(), false);
+  assert.deepEqual(e.events, ['window:hide']);
+});
+
+test('fullscreen hide to background waits for AppKit to leave the Space', async () => {
+  const e = await setup();
+  e.settleFullscreen(true);
+  e.api.hideMainWindowToBackground();
+  assert.deepEqual(e.win.fullscreenRequests, [false]);
+  assert.deepEqual(e.events, []);
+  e.settleFullscreen(false);
+  assert.deepEqual(e.events, ['window:hide', 'tray:false', 'dock:hide']);
+});
 
 test('fullscreen close waits for AppKit to leave the Space before hiding icons', async () => {
   const e = await setup();
@@ -527,6 +592,20 @@ test('plugin host show-on-top explicitly raises and waits for main window presen
   const modules = {
     electron: {},
     'node:os': { release: () => '25.0.0' },
+    // 窗口模块开始读 devtools 调试端口配置，测试里给默认值即可。
+    '../../shared/devTools': {
+      DEFAULT_DEVTOOLS_DEBUG_PORT: 9223,
+      MIN_DEVTOOLS_DEBUG_PORT: 1024,
+      MAX_DEVTOOLS_DEBUG_PORT: 65535,
+      parseDevToolsDebugPort: () => null,
+      normalizeDevToolsDebugPort: (value) => Number(value) || 9223,
+    },
+    '../shared/devTools': {
+      DEFAULT_DEVTOOLS_DEBUG_PORT: 9223,
+      parseDevToolsDebugPort: () => null,
+      normalizeDevToolsDebugPort: (value) => Number(value) || 9223,
+    },
+
     './registry': {
       ipcRegistry: {
         registerHandler: (name, handler) => handlers.set(name, handler),

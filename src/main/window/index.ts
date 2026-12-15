@@ -12,7 +12,8 @@ import {
 } from '../../shared/windowBackgroundStrategy';
 import { BrowserWindow, shell, app, nativeTheme, powerSaveBlocker, screen } from 'electron';
 import { join } from 'path';
-import { normalizeClosePreferences, type ThemeMode } from '../../shared/app';
+import { normalizeClosePreferences, normalizeThemeMode, type ThemeMode } from '../../shared/app';
+import { normalizeDevToolsDebugPort } from '../../shared/devTools';
 import {
   getMainAppSettings,
   setMainAppSetting,
@@ -56,7 +57,7 @@ import {
 
 const initialSettings = getMainAppSettings();
 let closePreferences = normalizeClosePreferences(initialSettings);
-let currentTheme: ThemeMode = initialSettings.theme;
+let currentTheme: ThemeMode = normalizeThemeMode(initialSettings.theme);
 let windowBackground = normalizeWindowBackground(initialSettings.windowBackground);
 let windowBackgroundActiveEnabled = windowBackground.enabled;
 const osBuild = Number(release().split('.')[2]);
@@ -81,10 +82,14 @@ let systemSuspended = false;
 let powerSaveBlockerId = -1;
 
 // 启动时同步开机自启动状态，确保注册表与设置一致
-app.setLoginItemSettings({ openAtLogin: initialSettings.autoLaunch });
+// dev 模式下 Electron.app 为临时构建产物且未签名，macOS 会拒绝注册登录项，跳过避免报错
+if (app.isPackaged) app.setLoginItemSettings({ openAtLogin: initialSettings.autoLaunch });
 
 let win: BrowserWindow | null = null;
 let mainWindowStartup: Promise<void> | null = null;
+
+/** 等待主窗口完成 Vue 挂载并发出 page-mounted 信号。 */
+export const waitForMainWindowReady = (): Promise<void> => mainWindowStartup ?? Promise.resolve();
 let initialMaximizePending = false;
 const applyInitialMaximize = () => {
   if (!initialMaximizePending || !canUseMainWindow(win)) return;
@@ -169,16 +174,26 @@ export function quitApplication() {
 
 export function requestMainWindowClose() {
   if (!canUseMainWindow(win)) return;
-  windowPresentationRevision++;
-  cancelPendingBackgroundClose();
 
   if (isQuitting || closePreferences.closeBehavior === 'exit') {
+    windowPresentationRevision++;
+    cancelPendingBackgroundClose();
     quitApplication();
     return;
   }
 
+  hideMainWindowToBackground();
+}
+
+// 隐藏主窗口；关闭行为为「最小化到托盘」时按偏好进入 macOS 后台模式。
+export function hideMainWindowToBackground() {
+  if (!canUseMainWindow(win)) return;
+  windowPresentationRevision++;
+  cancelPendingBackgroundClose();
+
   if (
     process.platform !== 'darwin' ||
+    closePreferences.closeBehavior !== 'tray' ||
     (!closePreferences.hideDockInBackground && !closePreferences.hideMenuBarInBackground)
   ) {
     hideMainWindow();
@@ -381,7 +396,7 @@ export const registerMainWindowPreferenceHandlers = () => {
   );
 
   ipcRegistry.registerListener('update-theme', (_event, theme: ThemeMode) => {
-    currentTheme = theme;
+    currentTheme = normalizeThemeMode(theme);
     setMainAppSetting('theme', theme);
     syncMainWindowBackground();
   });
@@ -398,7 +413,8 @@ export const registerMainWindowPreferenceHandlers = () => {
 
   ipcRegistry.registerListener('update-auto-launch', (_event, enabled: boolean) => {
     setMainAppSetting('autoLaunch', enabled);
-    app.setLoginItemSettings({ openAtLogin: enabled });
+    // dev 模式下跳过登录项注册（未签名 app 必然被 macOS 拒绝），仅持久化设置
+    if (app.isPackaged) app.setLoginItemSettings({ openAtLogin: enabled });
   });
 
   ipcRegistry.registerListener('update-power-save-blocker', (_event, payload) => {
@@ -411,6 +427,11 @@ export const registerMainWindowPreferenceHandlers = () => {
   ipcRegistry.registerListener('update-devtools-enabled', (_event, enabled: boolean) => {
     devToolsEnabled = enabled;
     setMainAppSetting('devToolsEnabled', enabled);
+  });
+
+  ipcRegistry.registerListener('update-devtools-debug-port', (_event, port: number) => {
+    // 渲染进程传入的值不可信，持久化前统一归一化
+    setMainAppSetting('devToolsDebugPort', normalizeDevToolsDebugPort(port));
   });
 };
 

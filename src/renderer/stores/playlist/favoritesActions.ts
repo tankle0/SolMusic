@@ -8,16 +8,23 @@ import { PagedSongLoader } from '@/utils/PagedSongLoader';
 import { useUserStore } from '@/stores/user';
 import { usePlaylistCoversStore } from '@/stores/playlistCovers';
 import { isSameSong } from '@/utils/song';
+import {
+  isPluginCustomSong,
+  pluginFavoriteStateForSong,
+  setPluginFavoriteForSong,
+} from '@/plugins/favorites';
 import logger from '@/utils/logger';
 import { FAVORITES_PAGE_SIZE } from './constants';
 import { captureCollectionScope } from './accountScope';
 import {
   buildPlaylistTrackPayload,
+  buildSongMatchKeySet,
   dedupeSongs,
   includesPlaylistIdentity,
   removeSongsFromKnownList,
   resolveFavoriteSongKeys,
   resolveSongQueueKey,
+  songMatchesKeySet,
 } from './helpers';
 
 let favoritesLoader: PagedSongLoader<Song> | null = null;
@@ -142,9 +149,9 @@ const applyFavoriteChange = (songs: Song[], change: FavoriteChange): Song[] => {
   if (change.action === 'remove') {
     return removeSongsFromKnownList(songs, Array.from(change.songs));
   }
-  const added = change.songs.filter(
-    (song) => !songs.some((item) => isSameSong(item, song) || String(item.id) === String(song.id)),
-  );
+  // 曲库歌曲保留 isSameSong + id 兜底语义；插件曲目按命名空间隔离，避免对大收藏列表逐条 some 扫描。
+  const addedKeys = buildSongMatchKeySet(songs, true);
+  const added = change.songs.filter((song) => !songMatchesKeySet(song, addedKeys));
   return dedupeSongs([...added, ...songs]);
 };
 
@@ -233,6 +240,9 @@ export const favoritesActions = {
     };
   },
   isFavoriteSong(this: FavoritesStoreShape, song: Song) {
+    // 插件自定义曲目的收藏由插件提供方维护，不进入酷狗收藏键集；
+    // 插件通过 ctx.stores.playlist 读取时也必须拿到与宿主红心一致的答案。
+    if (isPluginCustomSong(song)) return pluginFavoriteStateForSong(song).favorite;
     return resolveFavoriteSongKeys(song).some((key) => this.favoriteSongKeySet.has(key));
   },
   refreshFavoriteSongIdentity(this: FavoritesStoreShape, song: Song) {
@@ -579,11 +589,16 @@ export const favoritesActions = {
       }
       existingSongs = dedupeSongs([...loadedSongs, ...this.getKnownPlaylistSongs(targetId)]);
     }
+    // 曲库歌曲保留 isSameSong 语义；插件曲目按命名空间隔离，避免对大歌单逐条 some 扫描。
+    // 收藏回填键集取本次待加入的 songs：只有「已在歌单中且本次也在加入列表里」
+    // 的条目才需要同步收藏状态；existingKeys 供下方新增去重使用。
+    const incomingKeys = buildSongMatchKeySet(songs, false);
+    const existingKeys = buildSongMatchKeySet(existingSongs, false);
     syncPlaylistFavorites(
       this,
       targetId,
       'add',
-      existingSongs.filter((item) => songs.some((song) => isSameSong(item, song))),
+      existingSongs.filter((item) => songMatchesKeySet(item, incomingKeys)),
     );
     const dedupedSongs: Song[] = [];
     const seenIncoming = new Set<string>();
@@ -591,7 +606,7 @@ export const favoritesActions = {
       const key = resolveSongQueueKey(song);
       if (seenIncoming.has(key)) return;
       seenIncoming.add(key);
-      if (existingSongs.some((item) => isSameSong(item, song))) return;
+      if (songMatchesKeySet(song, existingKeys)) return;
       dedupedSongs.push(song);
     });
 
@@ -744,6 +759,8 @@ export const favoritesActions = {
     return { successCount, failedCount };
   },
   async addToFavorites(this: FavoritesStoreShape, song: Song) {
+    // 插件自定义曲目没有酷狗身份，写入由插件提供方负责（provider 已就绪时同步返回结果）。
+    if (isPluginCustomSong(song)) return setPluginFavoriteForSong(song, true);
     const isCurrent = captureCollectionScope(this);
     const likedPlaylist = await this.ensureLikedPlaylistReady();
     if (!isCurrent()) return false;
@@ -787,6 +804,8 @@ export const favoritesActions = {
     return favoritesActions.removeFavoriteSong.call(this, song);
   },
   async removeFavoriteSong(this: FavoritesStoreShape, song: Song) {
+    // 插件自定义曲目的收藏状态由插件提供方维护，不能按酷狗 fileId 删除。
+    if (isPluginCustomSong(song)) return setPluginFavoriteForSong(song, false);
     const isCurrent = captureCollectionScope(this);
     const matched = this.favorites.find(
       (item) => isSameSong(item, song) || String(item.id) === String(song.id),

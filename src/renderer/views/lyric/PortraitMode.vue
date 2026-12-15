@@ -5,10 +5,12 @@ import { usePlayerControls } from '@/composables/usePlayerControls';
 import { useSettingStore } from '@/stores/setting';
 import { useLyricPortrait } from '@/composables/useLyricPortrait';
 import { useLyricBackground } from './composables/useLyricBackground';
+import { useLyricPageIsDark } from './composables/useLyricAppearance';
 import { coverFallbackRevision } from '@/plugins/coverFallback';
 import { resolveCoverDisplayUrl } from '@/utils/cover';
 import Cover from '@/components/ui/Cover.vue';
 import LyricScroller from './LyricScroller.vue';
+import { portraitLyricCollapsed } from './portraitCollapseState';
 import { useLyricStore } from '@/stores/lyric';
 import { useLyricSkin } from './composables/useLyricSkin';
 import {
@@ -16,6 +18,7 @@ import {
   LYRIC_SKIN_PORTRAIT_DEFAULTS,
   resolveLyricSkinColor,
 } from './skins/config';
+import { resolvePlayedColor, resolveUnplayedColor } from './skins/colorOverride';
 
 const { currentTrack } = usePlayerControls();
 const settingStore = useSettingStore();
@@ -26,9 +29,20 @@ const currentTrackLyricHash = computed(() =>
   String(currentTrack.value?.hash ?? currentTrack.value?.id ?? '').trim(),
 );
 
-// 背景主题色（无写真时使用）
+// 背景主题色（无写真时使用）。兜底背景与遮罩直接消费 LyricPage 下发的分档变量，
+// 避免与 LyricPage 的 lyricPalette 重复维护两份同值配置。
 const coverUrl = computed(() => currentTrack.value?.coverUrl);
-const { backgroundColor } = useLyricBackground(coverUrl);
+const lyricIsDark = useLyricPageIsDark();
+const { backgroundColor } = useLyricBackground(coverUrl, lyricIsDark);
+const fallbackBg = 'var(--lyric-page-bg, #1a1d22)';
+const blurOverlayColor = 'var(--lyric-blur-overlay-bg, rgba(0, 0, 0, 0.5))';
+const dimOverlayColor = 'var(--lyric-dim-overlay-bg, black)';
+// 写真遮罩不透明度：浅色档深字落在普遍偏暗的写真相册上不可读，
+// 遮罩（白色提亮）需要保留下限，避免用户把 backdropOpacity 调到 100 后完全无遮罩
+const dimOverlayOpacity = computed(() => {
+  const userOpacity = 1 - settings.value.backdropOpacity / 100;
+  return lyricIsDark.value ? userOpacity : Math.max(0.4, userOpacity);
+});
 const displayCoverUrl = computed(() => {
   void coverFallbackRevision.value;
   return resolveCoverDisplayUrl(coverUrl.value, 400, { scope: 'lyric-background' });
@@ -140,8 +154,30 @@ const clearBlurLayers = () => {
   visibleBlurLayer.value = 0;
 };
 
+const props = defineProps<{
+  /** 动态壁纸窗口使用：收起状态由播放页广播过来，本地不再自己计时收起。 */
+  forcedCollapsed?: boolean;
+  /** 动态壁纸配色自带的歌词颜色；空值表示跟随皮肤设置。 */
+  colorOverride?: string;
+}>();
+// 壁纸配色命中时覆盖已播/未播字色，未播字用同色半透明保留层次。
+const playedColor = computed(() =>
+  resolvePlayedColor(
+    props.colorOverride,
+    resolveLyricSkinColor(settings.value.playedColor, lyricStore.effectivePlayedColor),
+  ),
+);
+const unplayedColor = computed(() =>
+  resolveUnplayedColor(
+    props.colorOverride,
+    resolveLyricSkinColor(settings.value.unplayedColor, lyricStore.effectiveUnplayedColor),
+  ),
+);
+
 // ── 收起逻辑 ──
 const isLyricCollapsed = ref(false);
+// 手动展开后不再自动收起，直到再次点击收起。
+const manualExpanded = ref(false);
 let collapseTimer: number | null = null;
 
 const clearCollapseTimer = () => {
@@ -153,6 +189,8 @@ const clearCollapseTimer = () => {
 
 const scheduleCollapse = () => {
   clearCollapseTimer();
+  if (props.forcedCollapsed !== undefined) return;
+  if (manualExpanded.value) return;
   if (!settings.value.autoCollapseEnabled) return;
   const delay = Math.max(settings.value.autoCollapseDelay || 5, 5) * 1000;
   collapseTimer = window.setTimeout(() => {
@@ -162,11 +200,40 @@ const scheduleCollapse = () => {
 };
 
 const handleCollapseClick = () => {
-  isLyricCollapsed.value = !isLyricCollapsed.value;
   if (!isLyricCollapsed.value) {
-    scheduleCollapse();
+    manualExpanded.value = false;
+    clearCollapseTimer();
+    isLyricCollapsed.value = true;
+    return;
   }
+  // 点开就保持展开，不再按定时器自己缩回去。
+  manualExpanded.value = true;
+  clearCollapseTimer();
+  isLyricCollapsed.value = false;
 };
+
+// 播放页把收起状态共享出去（壁纸窗口据此渲染）；壁纸窗口自己是被动方，不回写。
+if (props.forcedCollapsed === undefined) {
+  watch(
+    isLyricCollapsed,
+    (collapsed) => {
+      portraitLyricCollapsed.value = collapsed;
+    },
+    // 挂载时也要同步一次：重新打开播放页默认是展开的，
+    // 不同步的话壁纸端会停留在上一次的收起状态。
+    { immediate: true },
+  );
+}
+watch(
+  () => props.forcedCollapsed,
+  (collapsed) => {
+    if (collapsed === undefined) return;
+    clearCollapseTimer();
+    manualExpanded.value = !collapsed;
+    isLyricCollapsed.value = collapsed;
+  },
+  { immediate: true },
+);
 
 // 鼠标活动
 const isMouseActive = ref(false);
@@ -324,7 +391,7 @@ defineExpose({
 <template>
   <div class="portrait-mode" @mousemove="handleMouseMove" @wheel.passive="handleWheel">
     <!-- 写真背景 -->
-    <div class="portrait-backdrop" :style="{ backgroundColor: backgroundColor || '#1a1d22' }">
+    <div class="portrait-backdrop" :style="{ backgroundColor: backgroundColor || fallbackBg }">
       <div class="portrait-blur-stack">
         <img
           v-for="(_, layerIndex) in blurLayers"
@@ -334,7 +401,11 @@ defineExpose({
           class="portrait-blur-img"
           :class="{ 'is-visible': visibleBlurLayer === layerIndex }"
         />
-        <div v-if="hasVisibleBlur" class="portrait-blur-overlay"></div>
+        <div
+          v-if="hasVisibleBlur"
+          class="portrait-blur-overlay"
+          :style="{ background: blurOverlayColor }"
+        ></div>
       </div>
       <div class="portrait-media-stack">
         <Cover
@@ -358,11 +429,11 @@ defineExpose({
       </div>
     </div>
 
-    <!-- 遮罩层（有写真或启用封面兜底时压暗，透明度由设置控制） -->
+    <!-- 遮罩层（有写真或启用封面兜底时压暗/提亮，透明度由设置控制） -->
     <div
       v-if="hasVisiblePortrait || showCoverFallback"
       class="portrait-overlay"
-      :style="{ opacity: 1 - settings.backdropOpacity / 100 }"
+      :style="{ opacity: dimOverlayOpacity, background: dimOverlayColor }"
     ></div>
 
     <!-- 歌词区域 -->
@@ -371,15 +442,10 @@ defineExpose({
         :collapsed="isLyricCollapsed"
         :font-scale="settings.fontScale"
         :font-weight-index="settings.fontWeightIndex"
-        :played-color="resolveLyricSkinColor(settings.playedColor, lyricStore.effectivePlayedColor)"
-        :unplayed-color="
-          resolveLyricSkinColor(settings.unplayedColor, lyricStore.effectiveUnplayedColor)
-        "
+        :played-color="playedColor"
+        :unplayed-color="unplayedColor"
       />
     </div>
-
-    <!-- 收起时点击展开的遮罩 -->
-    <div v-if="isLyricCollapsed" class="portrait-expand-overlay" @click="handleCollapseClick"></div>
   </div>
 </template>
 
@@ -455,13 +521,13 @@ defineExpose({
 .portrait-blur-overlay {
   position: absolute;
   inset: 0;
-  background: rgba(0, 0, 0, 0.5);
+  /* 颜色由模板内联的 --lyric-blur-overlay-bg 分档变量提供 */
 }
 
 .portrait-overlay {
   position: fixed;
   inset: 0;
-  background: black;
+  /* 颜色由模板内联的 --lyric-dim-overlay-bg 分档变量提供 */
   pointer-events: none;
   z-index: 1;
 }
@@ -473,12 +539,5 @@ defineExpose({
   top: 0;
   bottom: 0;
   z-index: 10;
-}
-
-.portrait-expand-overlay {
-  position: absolute;
-  inset: 0;
-  z-index: 9;
-  cursor: pointer;
 }
 </style>

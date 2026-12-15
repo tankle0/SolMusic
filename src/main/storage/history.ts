@@ -1,6 +1,10 @@
 import type {
+  StorageHistoryAccountPayload,
+  StorageHistoryAddListenTimePayload,
+  StorageHistoryAddListenTimeResult,
   StorageHistoryEntry,
   StorageHistoryGetEntriesPayload,
+  StorageHistoryListenTotalResult,
   StorageHistoryRecordPlayPayload,
   StorageHistoryRemoveEntriesPayload,
   StorageResetResult,
@@ -34,12 +38,37 @@ export class HistoryStorage {
     );
   }
 
+  /** 累加本地实听时长；条目不存在时返回 updated: 0，不重建条目 */
+  addListenTime(payload: StorageHistoryAddListenTimePayload): StorageHistoryAddListenTimeResult {
+    return parseJson<StorageHistoryAddListenTimeResult>(
+      getNativeStorage().historyAddListenTime(JSON.stringify(payload)),
+      { ok: false, updated: 0 },
+    );
+  }
+
+  /** 读取指定账号的终身累计实听时长（独立于播放历史条目，历史裁剪/删除不影响） */
+  getListenTotal(payload: StorageHistoryAccountPayload): StorageHistoryListenTotalResult {
+    return parseJson<StorageHistoryListenTotalResult>(
+      getNativeStorage().historyGetListenTotal(JSON.stringify(payload)),
+      {
+        ok: false,
+        listenedMs: 0,
+      },
+    );
+  }
+
   removeEntries(payload: StorageHistoryRemoveEntriesPayload): StorageResetResult {
     return writeResult(getNativeStorage().historyRemoveEntries(JSON.stringify(payload)));
   }
 
-  clear(): StorageResetResult {
-    return writeResult(getNativeStorage().historyClear());
+  /** 只清空指定账号的历史条目；终身累计按既有语义保留 */
+  clear(payload: StorageHistoryAccountPayload): StorageResetResult {
+    return writeResult(getNativeStorage().historyClear(JSON.stringify(payload)));
+  }
+
+  /** 升级迁移：把旧版未归属的历史与累计过户给首次访问的账号 */
+  adoptLegacy(payload: StorageHistoryAccountPayload): StorageResetResult {
+    return writeResult(getNativeStorage().historyAdoptLegacy(JSON.stringify(payload)));
   }
 }
 

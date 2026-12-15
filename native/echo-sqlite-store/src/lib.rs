@@ -4,7 +4,7 @@ use rusqlite::backup::{Backup, StepResult};
 use rusqlite::types::{Value as SqlValue, ValueRef};
 use rusqlite::{params, params_from_iter, Connection, OpenFlags, OptionalExtension, Transaction};
 use serde_json::{json, Map, Value};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -32,6 +32,9 @@ struct QueueData {
     updated_at: i64,
     dynamic: bool,
     meta: Value,
+    /// 按账号记录的最后使用序号（账号键为字符串，匿名账号为 "0"）；
+    /// 队列内容与全局时间戳共享，只有这份使用记录按账号隔离。
+    usage_by_account: BTreeMap<String, i64>,
 }
 
 struct QueueRow {
@@ -92,6 +95,20 @@ fn with_connection_mut<T>(
     callback(connection)
 }
 
+/// play_history 的列与约束：新库建表与旧库重建共用同一份定义，避免两处 DDL 漂移。
+const PLAY_HISTORY_BODY: &str = r#"
+          account_id TEXT NOT NULL DEFAULT '',
+          song_key TEXT NOT NULL,
+          history_key TEXT NOT NULL,
+          last_played_at INTEGER NOT NULL,
+          play_count INTEGER NOT NULL DEFAULT 1,
+          listened_ms INTEGER NOT NULL DEFAULT 0,
+          source INTEGER NOT NULL DEFAULT 0,
+          PRIMARY KEY (account_id, song_key),
+          UNIQUE (account_id, history_key),
+          FOREIGN KEY (song_key) REFERENCES songs(song_key) ON DELETE CASCADE
+        "#;
+
 fn ensure_schema(connection: &Connection) -> NativeResult<()> {
     map_sql(connection.execute_batch(
         r#"
@@ -124,6 +141,14 @@ fn ensure_schema(connection: &Connection) -> NativeResult<()> {
           updated_at INTEGER NOT NULL
         );
 
+        CREATE TABLE IF NOT EXISTS playback_queue_usage (
+          queue_id TEXT NOT NULL,
+          account_id TEXT NOT NULL,
+          last_used INTEGER NOT NULL,
+          PRIMARY KEY (queue_id, account_id),
+          FOREIGN KEY (queue_id) REFERENCES playback_queues(id) ON DELETE CASCADE
+        );
+
         CREATE TABLE IF NOT EXISTS songs (
           song_key TEXT PRIMARY KEY,
           source_id TEXT,
@@ -152,19 +177,138 @@ fn ensure_schema(connection: &Connection) -> NativeResult<()> {
 
         CREATE INDEX IF NOT EXISTS idx_queue_items_song_key
           ON queue_items(song_key);
-
-        CREATE TABLE IF NOT EXISTS play_history (
-          song_key TEXT PRIMARY KEY,
-          history_key TEXT NOT NULL UNIQUE,
-          last_played_at INTEGER NOT NULL,
-          play_count INTEGER NOT NULL DEFAULT 1,
-          FOREIGN KEY (song_key) REFERENCES songs(song_key) ON DELETE CASCADE
-        );
-
-        CREATE INDEX IF NOT EXISTS idx_play_history_last_played_at
-          ON play_history(last_played_at DESC);
         "#,
-    ))
+    ))?;
+    map_sql(connection.execute(
+        &format!("CREATE TABLE IF NOT EXISTS play_history ({PLAY_HISTORY_BODY})"),
+        [],
+    ))?;
+    map_sql(connection.execute(
+        "CREATE TABLE IF NOT EXISTS listen_totals (
+          account_id TEXT PRIMARY KEY,
+          listened_ms INTEGER NOT NULL DEFAULT 0
+        )",
+        [],
+    ))?;
+    Ok(())
+}
+
+/// 老库补列：`CREATE TABLE IF NOT EXISTS` 不会给已存在的表加列，需幂等补列。
+/// 每次启动都会执行，列已存在时直接返回。
+fn ensure_play_history_columns(connection: &Connection) -> NativeResult<()> {
+    let has_listened_ms: i64 = map_sql(connection.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('play_history') WHERE name = 'listened_ms'",
+        [],
+        |row| row.get(0),
+    ))?;
+    if has_listened_ms == 0 {
+        map_sql(connection.execute(
+            "ALTER TABLE play_history ADD COLUMN listened_ms INTEGER NOT NULL DEFAULT 0",
+            [],
+        ))?;
+    }
+    // source 保存官方私 FM 的播放入口来源位（s 字段），老数据统一为 0。
+    let has_source: i64 = map_sql(connection.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('play_history') WHERE name = 'source'",
+        [],
+        |row| row.get(0),
+    ))?;
+    if has_source == 0 {
+        map_sql(connection.execute(
+            "ALTER TABLE play_history ADD COLUMN source INTEGER NOT NULL DEFAULT 0",
+            [],
+        ))?;
+    }
+    Ok(())
+}
+
+/// 播放历史按账号隔离：旧表以 song_key 为单主键，无法同时容纳多账号的同一首歌，
+/// 需要一次性重建为 (account_id, song_key) 复合主键。旧行统一写入空账号 ''（legacy 未归属），
+/// 由前端首次访问时调用 `history_adopt_legacy` 归给当前账号，避免升级后历史凭空消失。
+fn ensure_play_history_accounts(connection: &Connection) -> NativeResult<()> {
+    let has_account_id: i64 = map_sql(connection.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('play_history') WHERE name = 'account_id'",
+        [],
+        |row| row.get(0),
+    ))?;
+    if has_account_id == 0 {
+        let tx = map_sql(connection.unchecked_transaction())?;
+        map_sql(tx.execute(
+            &format!("CREATE TABLE play_history_by_account ({PLAY_HISTORY_BODY})"),
+            [],
+        ))?;
+        map_sql(tx.execute_batch(
+            r#"
+            INSERT INTO play_history_by_account (
+              account_id, song_key, history_key, last_played_at, play_count, listened_ms, source
+            )
+            SELECT '', song_key, history_key, last_played_at, play_count, listened_ms, source
+            FROM play_history;
+            DROP TABLE play_history;
+            ALTER TABLE play_history_by_account RENAME TO play_history;
+            "#,
+        ))?;
+        map_sql(tx.commit())?;
+    }
+    // 旧库重建前没有这个索引；新库由这里统一建，保证迁移后查询有账号维度索引。
+    map_sql(connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_play_history_account_last_played \
+         ON play_history(account_id, last_played_at DESC)",
+        [],
+    ))?;
+    Ok(())
+}
+
+/// 终身累计表按账号隔离，并保留首启回填行为：
+/// 本特性早期版本只把时长写进 play_history，首次建表时用历史条目之和作为起点，
+/// 避免升级后统计卡回落为 0。旧版单行表（id = 1）重建为空账号行，由 adopt 归属。
+fn ensure_listen_totals(connection: &Connection) -> NativeResult<()> {
+    let has_account_id: i64 = map_sql(connection.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('listen_totals') WHERE name = 'account_id'",
+        [],
+        |row| row.get(0),
+    ))?;
+    if has_account_id == 0 {
+        let legacy: i64 = map_sql(
+            connection
+                .query_row(
+                    "SELECT listened_ms FROM listen_totals WHERE id = 1",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional(),
+        )?
+        .unwrap_or(0);
+        let tx = map_sql(connection.unchecked_transaction())?;
+        map_sql(tx.execute_batch(
+            r#"
+            DROP TABLE IF EXISTS listen_totals;
+            CREATE TABLE listen_totals (
+              account_id TEXT PRIMARY KEY,
+              listened_ms INTEGER NOT NULL DEFAULT 0
+            );
+            "#,
+        ))?;
+        map_sql(tx.execute(
+            "INSERT INTO listen_totals (account_id, listened_ms) VALUES ('', ?)",
+            params![legacy],
+        ))?;
+        map_sql(tx.commit())?;
+    }
+    let existing: i64 =
+        map_sql(connection.query_row("SELECT COUNT(*) FROM listen_totals", [], |row| row.get(0)))?;
+    if existing == 0 {
+        let seeded: i64 = map_sql(connection.query_row(
+            "SELECT COALESCE(SUM(listened_ms), 0) FROM play_history",
+            [],
+            |row| row.get(0),
+        ))?;
+        map_sql(connection.execute(
+            "INSERT INTO listen_totals (account_id, listened_ms) VALUES ('', ?)",
+            params![seeded],
+        ))?;
+    }
+    Ok(())
 }
 
 fn parse_json(value: &str) -> NativeResult<Value> {
@@ -423,6 +567,23 @@ fn object_or_empty(value: Option<&Value>) -> Value {
     }
 }
 
+fn normalize_queue_usage(value: Option<&Value>) -> BTreeMap<String, i64> {
+    let mut usage = BTreeMap::new();
+    if let Some(Value::Object(map)) = value {
+        for (account, last_used) in map {
+            let account = account.trim();
+            let Some(last_used) = last_used.as_i64() else {
+                continue;
+            };
+            if account.is_empty() || last_used <= 0 {
+                continue;
+            }
+            usage.insert(account.to_string(), last_used);
+        }
+    }
+    usage
+}
+
 fn normalize_queue(value: &Value) -> QueueData {
     let map = value.as_object().cloned().unwrap_or_default();
     let current_track_id = match map.get("currentTrackId") {
@@ -448,6 +609,7 @@ fn normalize_queue(value: &Value) -> QueueData {
         updated_at: int_prop(&map, "updatedAt", now_ms()),
         dynamic: bool_prop(&map, "dynamic", false),
         meta: object_or_empty(map.get("meta")),
+        usage_by_account: normalize_queue_usage(map.get("usageByAccount")),
     }
 }
 
@@ -565,6 +727,20 @@ fn upsert_queue(
             queue.updated_at
         ],
     ))?;
+    // 使用记录按账号独立存储：只做逐账号 upsert，不再整份删除重写。
+    // 整份回写会让旧快照/其他窗口的写入覆盖掉对方刚记录的使用序号；
+    // 以 last_used 取最大值合并，保证同一账号的“最近常听”顺序只前进不后退。
+    // 记录的生命周期跟随队列（删除队列时由外键级联清理）。
+    for (account, last_used) in &queue.usage_by_account {
+        map_sql(tx.execute(
+            r#"
+            INSERT INTO playback_queue_usage (queue_id, account_id, last_used) VALUES (?, ?, ?)
+            ON CONFLICT(queue_id, account_id) DO UPDATE SET
+              last_used = MAX(last_used, excluded.last_used)
+            "#,
+            params![queue.id, account, last_used],
+        ))?;
+    }
     Ok(())
 }
 
@@ -706,6 +882,22 @@ fn queue_song_count(connection: &Connection, queue_id: &str) -> NativeResult<i64
     ))
 }
 
+fn queue_usage_json(connection: &Connection, queue_id: &str) -> NativeResult<Value> {
+    let mut stmt = map_sql(
+        connection
+            .prepare("SELECT account_id, last_used FROM playback_queue_usage WHERE queue_id = ?"),
+    )?;
+    let rows = map_sql(stmt.query_map(params![queue_id], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+    }))?;
+    let mut usage = Map::new();
+    for row in rows {
+        let (account, last_used) = map_sql(row)?;
+        usage.insert(account, json!(last_used));
+    }
+    Ok(Value::Object(usage))
+}
+
 fn hydrate_queue(
     connection: &Connection,
     row: &QueueRow,
@@ -751,6 +943,7 @@ fn hydrate_queue(
         "updatedAt": row.updated_at,
         "dynamic": row.dynamic == 1,
         "meta": parse_json_fallback(&row.meta_json, json!({})),
+        "usageByAccount": queue_usage_json(connection, &row.id)?,
     }))
 }
 
@@ -872,6 +1065,8 @@ fn history_entry_from_row(
     history_key: String,
     last_played_at: i64,
     play_count: i64,
+    listened_ms: i64,
+    source: i64,
     payload_json: String,
 ) -> Value {
     let mut song = parse_json_fallback(&payload_json, json!({}));
@@ -882,36 +1077,50 @@ fn history_entry_from_row(
             Value::Number(last_played_at.into()),
         );
         song_map.insert("playCount".to_string(), Value::Number(play_count.into()));
+        song_map.insert("listenedMs".to_string(), Value::Number(listened_ms.into()));
     }
     json!({
         "song": song,
         "lastPlayedAt": last_played_at,
         "playCount": play_count,
+        "listenedMs": listened_ms,
+        "source": source,
         "historyKey": history_key,
     })
 }
 
-fn history_entries_json(connection: &Connection, offset: i64, limit: i64) -> NativeResult<String> {
+fn history_entries_json(
+    connection: &Connection,
+    account_id: &str,
+    offset: i64,
+    limit: i64,
+) -> NativeResult<String> {
     let safe_offset = offset.max(0);
     let safe_limit = limit.clamp(1, 5000);
     let mut stmt = map_sql(connection.prepare(
         r#"
         SELECT play_history.history_key, play_history.last_played_at,
-               play_history.play_count, songs.payload_json
+               play_history.play_count, play_history.listened_ms, play_history.source,
+               songs.payload_json
         FROM play_history
         INNER JOIN songs ON songs.song_key = play_history.song_key
+        WHERE play_history.account_id = ?
         ORDER BY play_history.last_played_at DESC
         LIMIT ? OFFSET ?
         "#,
     ))?;
-    let rows = map_sql(stmt.query_map(params![safe_limit, safe_offset], |row| {
-        Ok(history_entry_from_row(
-            row.get(0)?,
-            row.get(1)?,
-            row.get(2)?,
-            row.get(3)?,
-        ))
-    }))?;
+    let rows = map_sql(
+        stmt.query_map(params![account_id, safe_limit, safe_offset], |row| {
+            Ok(history_entry_from_row(
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+            ))
+        }),
+    )?;
 
     let mut entries = Vec::new();
     for row in rows {
@@ -922,6 +1131,7 @@ fn history_entries_json(connection: &Connection, offset: i64, limit: i64) -> Nat
 
 fn history_entry_json_by_song_key(
     connection: &Connection,
+    account_id: &str,
     song_key: &str,
 ) -> NativeResult<Option<String>> {
     let entry = map_sql(
@@ -929,18 +1139,21 @@ fn history_entry_json_by_song_key(
             .query_row(
                 r#"
                 SELECT play_history.history_key, play_history.last_played_at,
-                       play_history.play_count, songs.payload_json
+                       play_history.play_count, play_history.listened_ms, play_history.source,
+                       songs.payload_json
                 FROM play_history
                 INNER JOIN songs ON songs.song_key = play_history.song_key
-                WHERE play_history.song_key = ?
+                WHERE play_history.account_id = ? AND play_history.song_key = ?
                 "#,
-                params![song_key],
+                params![account_id, song_key],
                 |row| {
                     Ok(history_entry_from_row(
                         row.get(0)?,
                         row.get(1)?,
                         row.get(2)?,
                         row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
                     ))
                 },
             )
@@ -953,18 +1166,19 @@ fn history_entry_json_by_song_key(
     }
 }
 
-fn prune_history(tx: &Transaction<'_>, max_entries: i64) -> NativeResult<()> {
+fn prune_history(tx: &Transaction<'_>, account_id: &str, max_entries: i64) -> NativeResult<()> {
     let safe_max = max_entries.clamp(1, 5000);
     map_sql(tx.execute(
         r#"
         DELETE FROM play_history
-        WHERE song_key NOT IN (
+        WHERE account_id = ? AND song_key NOT IN (
           SELECT song_key FROM play_history
+          WHERE account_id = ?
           ORDER BY last_played_at DESC
           LIMIT ?
         )
         "#,
-        params![safe_max],
+        params![account_id, account_id, safe_max],
     ))?;
     Ok(())
 }
@@ -991,6 +1205,9 @@ fn cleanup_orphan_songs(connection: &Connection) -> NativeResult<()> {
 pub fn initialize(database_path: String) -> NativeResult<()> {
     let connection = map_sql(Connection::open(database_path))?;
     ensure_schema(&connection)?;
+    ensure_play_history_columns(&connection)?;
+    ensure_play_history_accounts(&connection)?;
+    ensure_listen_totals(&connection)?;
     cleanup_orphan_songs(&connection)?;
     let mut guard = DATABASE
         .lock()
@@ -1381,27 +1598,44 @@ pub fn playback_set_active_queue(queue_id: String) -> NativeResult<String> {
     })
 }
 
+/// 账号键统一走这里：匿名账号为 "0"（与上游 account 0 语义一致），
+/// 空串仅保留给升级前未归属的旧数据，普通读写不得落在空串上。
+fn account_from_payload(payload: &Map<String, Value>) -> String {
+    let account = optional_string_prop(payload, "accountId").unwrap_or_default();
+    let account = account.trim();
+    if account.is_empty() {
+        "0".to_string()
+    } else {
+        account.to_string()
+    }
+}
+
 #[napi]
 pub fn history_get_entries(payload_json: Option<String>) -> NativeResult<String> {
     let payload = match payload_json {
         Some(value) if !value.trim().is_empty() => parse_payload(&value)?,
         _ => Map::new(),
     };
+    let account = account_from_payload(&payload);
     let offset = int_prop(&payload, "offset", 0);
     let limit = int_prop(&payload, "limit", 500);
 
-    with_connection(|connection| history_entries_json(connection, offset, limit))
+    with_connection(|connection| history_entries_json(connection, &account, offset, limit))
 }
 
 #[napi]
 pub fn history_record_play(payload_json: String) -> NativeResult<String> {
     let payload = parse_payload(&payload_json)?;
+    let account = account_from_payload(&payload);
     let song = payload
         .get("song")
         .ok_or_else(|| err("History payload is missing song"))?
         .clone();
     let played_at = int_prop(&payload, "playedAt", now_ms());
     let max_entries = int_prop(&payload, "maxEntries", 500);
+    // 官方私 FM 来源位是位掩码（1=搜索、8=最近播放、128=私人FM、256=每日推荐…），
+    // 0 表示来源未知；未知来源不覆盖已记录的已知来源。
+    let source = int_prop(&payload, "source", 0).clamp(0, 0xffff);
     let history_key = history_key_for_song(&song, played_at);
 
     with_connection_mut(|connection| {
@@ -1409,8 +1643,8 @@ pub fn history_record_play(payload_json: String) -> NativeResult<String> {
         let song_key = upsert_song(&tx, &song, played_at)?;
         let existing_play_count: Option<i64> = map_sql(
             tx.query_row(
-                "SELECT play_count FROM play_history WHERE song_key = ?",
-                params![song_key.as_str()],
+                "SELECT play_count FROM play_history WHERE account_id = ? AND song_key = ?",
+                params![account.as_str(), song_key.as_str()],
                 |row| row.get(0),
             )
             .optional(),
@@ -1418,26 +1652,116 @@ pub fn history_record_play(payload_json: String) -> NativeResult<String> {
         let play_count = existing_play_count.unwrap_or(0) + 1;
         map_sql(tx.execute(
             r#"
-            INSERT INTO play_history (song_key, history_key, last_played_at, play_count)
-            VALUES (?, ?, ?, ?)
-            ON CONFLICT(song_key) DO UPDATE SET
+            INSERT INTO play_history (
+              account_id, song_key, history_key, last_played_at, play_count, source
+            )
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(account_id, song_key) DO UPDATE SET
               history_key = excluded.history_key,
               last_played_at = excluded.last_played_at,
-              play_count = excluded.play_count
+              play_count = excluded.play_count,
+              source = CASE
+                WHEN excluded.source != 0 THEN excluded.source
+                ELSE play_history.source
+              END
             "#,
-            params![song_key.as_str(), history_key, played_at, play_count],
+            params![
+                account.as_str(),
+                song_key.as_str(),
+                history_key,
+                played_at,
+                play_count,
+                source
+            ],
         ))?;
-        prune_history(&tx, max_entries)?;
+        prune_history(&tx, &account, max_entries)?;
         cleanup_orphan_songs(&tx)?;
         map_sql(tx.commit())?;
-        history_entry_json_by_song_key(connection, &normalize_song_key(&song))?
+        history_entry_json_by_song_key(connection, &account, &normalize_song_key(&song))?
             .ok_or_else(|| err("History entry was not saved"))
+    })
+}
+
+#[napi]
+pub fn history_add_listen_time(payload_json: String) -> NativeResult<String> {
+    let payload = parse_payload(&payload_json)?;
+    let account = account_from_payload(&payload);
+    let song = payload
+        .get("song")
+        .ok_or_else(|| err("History payload is missing song"))?;
+    // 只接受正时长；单次上限 6 小时纯属防御（正常周期结算远小于此值）
+    let listened_ms = int_prop(&payload, "listenedMs", 0).clamp(0, 6 * 60 * 60 * 1000);
+    if listened_ms == 0 {
+        return Ok(json!({ "ok": true, "updated": 0, "listenedMs": 0 }).to_string());
+    }
+    let song_key = normalize_song_key(song);
+
+    with_connection_mut(|connection| {
+        let tx = map_sql(connection.transaction())?;
+        // 条目维度：不做 upsert，条目已被删除/从未记录时 updated = 0，避免「删除后复活」。
+        // RETURNING 直接带回累加后的权威总值，前端据此覆盖本地缓存，避免增量漂移。
+        let entry_total: Option<i64> = map_sql(
+            tx.query_row(
+                r#"
+                UPDATE play_history
+                SET listened_ms = listened_ms + ?
+                WHERE account_id = ? AND song_key = ?
+                RETURNING listened_ms
+                "#,
+                params![listened_ms, account.as_str(), song_key.as_str()],
+                |row| row.get(0),
+            )
+            .optional(),
+        )?;
+        // 终身累计独立于条目：条目被裁剪/删除后，实际听过的时长仍应计入；
+        // 累计同样按账号隔离，避免切换账号后统计串号。
+        let lifetime_total: i64 = map_sql(tx.query_row(
+            r#"
+            INSERT INTO listen_totals (account_id, listened_ms) VALUES (?, ?)
+            ON CONFLICT(account_id) DO UPDATE SET
+              listened_ms = listen_totals.listened_ms + excluded.listened_ms
+            RETURNING listened_ms
+            "#,
+            params![account.as_str(), listened_ms],
+            |row| row.get(0),
+        ))?;
+        map_sql(tx.commit())?;
+        let updated = i64::from(entry_total.is_some());
+        map_json(serde_json::to_string(&json!({
+            "ok": true,
+            "updated": updated,
+            "listenedMs": entry_total.unwrap_or(0),
+            "totalListenedMs": lifetime_total,
+        })))
+    })
+}
+
+#[napi]
+pub fn history_get_listen_total(payload_json: Option<String>) -> NativeResult<String> {
+    let payload = match payload_json {
+        Some(value) if !value.trim().is_empty() => parse_payload(&value)?,
+        _ => Map::new(),
+    };
+    let account = account_from_payload(&payload);
+    with_connection(|connection| {
+        let total: i64 = map_sql(
+            connection
+                .query_row(
+                    "SELECT listened_ms FROM listen_totals WHERE account_id = ?",
+                    params![account.as_str()],
+                    |row| row.get(0),
+                )
+                .optional(),
+        )?
+        .unwrap_or(0);
+        Ok(json!({ "ok": true, "listenedMs": total }).to_string())
     })
 }
 
 #[napi]
 pub fn history_remove_entries(payload_json: String) -> NativeResult<String> {
     let payload = parse_payload(&payload_json)?;
+    let account = account_from_payload(&payload);
     let keys = array_strings(payload.get("historyKeys"));
     if keys.is_empty() {
         return Ok(ok_json());
@@ -1447,8 +1771,8 @@ pub fn history_remove_entries(payload_json: String) -> NativeResult<String> {
         let tx = map_sql(connection.transaction())?;
         for key in keys {
             map_sql(tx.execute(
-                "DELETE FROM play_history WHERE history_key = ?",
-                params![key],
+                "DELETE FROM play_history WHERE account_id = ? AND history_key = ?",
+                params![account.as_str(), key],
             ))?;
         }
         cleanup_orphan_songs(&tx)?;
@@ -1458,11 +1782,84 @@ pub fn history_remove_entries(payload_json: String) -> NativeResult<String> {
 }
 
 #[napi]
-pub fn history_clear() -> NativeResult<String> {
+pub fn history_clear(payload_json: Option<String>) -> NativeResult<String> {
+    let payload = match payload_json {
+        Some(value) if !value.trim().is_empty() => parse_payload(&value)?,
+        _ => Map::new(),
+    };
+    let account = account_from_payload(&payload);
     with_connection_mut(|connection| {
         let tx = map_sql(connection.transaction())?;
-        map_sql(tx.execute("DELETE FROM play_history", []))?;
+        map_sql(tx.execute(
+            "DELETE FROM play_history WHERE account_id = ?",
+            params![account.as_str()],
+        ))?;
         cleanup_orphan_songs(&tx)?;
+        map_sql(tx.commit())?;
+        Ok(ok_json())
+    })
+}
+
+/// 升级迁移：把旧版未归属（account_id = ''）的播放历史与终身累计过户给首次访问的账号。
+/// 与上游一致，不猜测归属；区别是本地历史没有服务端副本可回退，所以由第一次实际访问的
+/// 账号接住旧数据，而不是让数据直接消失。空账号不参与过户（避免把旧数据误归匿名）。
+#[napi]
+pub fn history_adopt_legacy(payload_json: Option<String>) -> NativeResult<String> {
+    let payload = match payload_json {
+        Some(value) if !value.trim().is_empty() => parse_payload(&value)?,
+        _ => Map::new(),
+    };
+    let account = optional_string_prop(&payload, "accountId").unwrap_or_default();
+    let account = account.trim();
+    if account.is_empty() {
+        return Ok(ok_json());
+    }
+    with_connection_mut(|connection| {
+        let tx = map_sql(connection.transaction())?;
+        let pending_entries: i64 = map_sql(tx.query_row(
+            "SELECT COUNT(*) FROM play_history WHERE account_id = ''",
+            [],
+            |row| row.get(0),
+        ))?;
+        if pending_entries > 0 {
+            // 合并而不是覆盖：同一首歌如果该账号已经有较新的条目（例如降级后再升级），
+            // 累加次数与时长、保留较新的播放时间，history_key 也沿用账号现有条目。
+            // source 一并带出，保持与建表迁移、history_record_play 的列清单一致：
+            // 未归属旧行（account_id = ''）只由升级迁移产生，普通读写不会落到空账号，
+            // 其 source 恒为 0，带上该列不改变过户结果，也无需参与冲突合并。
+            map_sql(tx.execute(
+                r#"
+                INSERT INTO play_history (
+                  account_id, song_key, history_key, last_played_at, play_count, listened_ms, source
+                )
+                SELECT ?, song_key, history_key, last_played_at, play_count, listened_ms, source
+                FROM play_history WHERE account_id = ''
+                ON CONFLICT(account_id, song_key) DO UPDATE SET
+                  listened_ms = play_history.listened_ms + excluded.listened_ms,
+                  play_count = play_history.play_count + excluded.play_count,
+                  last_played_at = MAX(play_history.last_played_at, excluded.last_played_at)
+                "#,
+                params![account],
+            ))?;
+            map_sql(tx.execute("DELETE FROM play_history WHERE account_id = ''", []))?;
+        }
+        let pending_total: i64 = map_sql(tx.query_row(
+            "SELECT COUNT(*) FROM listen_totals WHERE account_id = ''",
+            [],
+            |row| row.get(0),
+        ))?;
+        if pending_total > 0 {
+            map_sql(tx.execute(
+                r#"
+                INSERT INTO listen_totals (account_id, listened_ms)
+                SELECT ?1, listened_ms FROM listen_totals WHERE account_id = ''
+                ON CONFLICT(account_id) DO UPDATE SET
+                  listened_ms = listen_totals.listened_ms + excluded.listened_ms
+                "#,
+                params![account],
+            ))?;
+            map_sql(tx.execute("DELETE FROM listen_totals WHERE account_id = ''", []))?;
+        }
         map_sql(tx.commit())?;
         Ok(ok_json())
     })
@@ -1622,10 +2019,204 @@ pub fn plugin_sqlite_backup(source_path: String, destination_path: String) -> Na
 
 #[cfg(test)]
 mod tests {
-    use super::{close, initialize, kv_apply_batch, kv_get, kv_set, plugin_sqlite_backup};
+    use super::{
+        close, history_add_listen_time, history_adopt_legacy, history_clear, history_get_entries,
+        history_get_listen_total, history_record_play, history_remove_entries, initialize,
+        kv_apply_batch, kv_get, kv_set, playback_get_snapshot, playback_remove_queue,
+        playback_replace_queue, playback_update_queue_meta, plugin_sqlite_backup,
+    };
     use rusqlite::Connection;
+    use serde_json::{json, Value};
     use std::fs;
+    use std::path::PathBuf;
+    use std::sync::{Mutex, MutexGuard};
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    /// 历史相关用例共用全局 DATABASE，必须串行执行避免互相 close/initialize。
+    fn test_db_lock() -> MutexGuard<'static, ()> {
+        static LOCK: Mutex<()> = Mutex::new(());
+        LOCK.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    fn temp_db_root(prefix: &str) -> PathBuf {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "echo-sqlite-{prefix}-test-{}-{nonce}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&root).expect("create test directory");
+        root
+    }
+
+    fn song_payload(mix_song_id: i64) -> String {
+        format!(
+            r#"{{"id":"{mix_song_id}","mixSongId":{mix_song_id},"name":"Test Song","artist":"Tester","hash":"hash-{mix_song_id}","duration":180}}"#
+        )
+    }
+
+    fn record_play_payload(mix_song_id: i64, played_at: i64) -> String {
+        record_play_payload_for("0", mix_song_id, played_at, 1000)
+    }
+
+    fn record_play_payload_for(
+        account: &str,
+        mix_song_id: i64,
+        played_at: i64,
+        max_entries: i64,
+    ) -> String {
+        format!(
+            r#"{{"accountId":"{account}","song":{},"playedAt":{played_at},"maxEntries":{max_entries}}}"#,
+            song_payload(mix_song_id)
+        )
+    }
+
+    fn record_play_payload_with_source(
+        account: &str,
+        mix_song_id: i64,
+        played_at: i64,
+        source: i64,
+    ) -> String {
+        format!(
+            r#"{{"accountId":"{account}","song":{},"playedAt":{played_at},"maxEntries":1000,"source":{source}}}"#,
+            song_payload(mix_song_id)
+        )
+    }
+
+    fn add_listen_time_payload(mix_song_id: i64, listened_ms: i64) -> String {
+        add_listen_time_payload_for("0", mix_song_id, listened_ms)
+    }
+
+    fn add_listen_time_payload_for(account: &str, mix_song_id: i64, listened_ms: i64) -> String {
+        format!(
+            r#"{{"accountId":"{account}","song":{},"listenedMs":{listened_ms}}}"#,
+            song_payload(mix_song_id)
+        )
+    }
+
+    fn history_entries() -> Value {
+        history_entries_for("0")
+    }
+
+    fn history_entries_for(account: &str) -> Value {
+        serde_json::from_str(
+            &history_get_entries(Some(format!(r#"{{"accountId":"{account}"}}"#)))
+                .expect("read history entries"),
+        )
+        .expect("history entries json")
+    }
+
+    fn listen_total() -> i64 {
+        listen_total_for("0")
+    }
+
+    fn listen_total_for(account: &str) -> i64 {
+        serde_json::from_str::<Value>(
+            &history_get_listen_total(Some(format!(r#"{{"accountId":"{account}"}}"#)))
+                .expect("read listen total"),
+        )
+        .expect("listen total json")["listenedMs"]
+            .as_i64()
+            .unwrap_or(-1)
+    }
+
+    /// 写入按账号隔离之前的库结构：单主键 play_history + 单行 listen_totals。
+    /// 旧行数据用于验证迁移与 adopt 过户。
+    fn write_legacy_history_database(database_path: &std::path::Path) {
+        let legacy = Connection::open(database_path).expect("open legacy database");
+        legacy
+            .execute_batch(
+                r#"
+                CREATE TABLE songs (
+                  song_key TEXT PRIMARY KEY,
+                  source_id TEXT,
+                  hash TEXT,
+                  title TEXT NOT NULL,
+                  artist TEXT NOT NULL DEFAULT '',
+                  album TEXT NOT NULL DEFAULT '',
+                  cover_url TEXT NOT NULL DEFAULT '',
+                  duration INTEGER NOT NULL DEFAULT 0,
+                  payload_json TEXT NOT NULL,
+                  updated_at INTEGER NOT NULL
+                );
+                CREATE TABLE play_history (
+                  song_key TEXT PRIMARY KEY,
+                  history_key TEXT NOT NULL UNIQUE,
+                  last_played_at INTEGER NOT NULL,
+                  play_count INTEGER NOT NULL DEFAULT 1,
+                  listened_ms INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE listen_totals (
+                  id INTEGER PRIMARY KEY CHECK (id = 1),
+                  listened_ms INTEGER NOT NULL DEFAULT 0
+                );
+                INSERT INTO songs (
+                  song_key, source_id, hash, title, artist, album, cover_url,
+                  duration, payload_json, updated_at
+                ) VALUES (
+                  'mx:77', '77', 'hash-77', 'Legacy Song', 'Tester', '', '',
+                  180, '{"id":"77","mixSongId":77,"name":"Legacy Song","artist":"Tester"}', 500
+                );
+                INSERT INTO play_history (
+                  song_key, history_key, last_played_at, play_count, listened_ms
+                ) VALUES ('mx:77', '77:500', 500, 2, 1_200);
+                INSERT INTO listen_totals (id, listened_ms) VALUES (1, 1_200);
+                "#,
+            )
+            .expect("write legacy schema");
+    }
+
+    /// 写入账号隔离早期版本的库结构：play_history 已带 account_id，但还没有 source 列。
+    /// 用于验证启动时的补列逻辑。
+    fn write_account_history_database_without_source(database_path: &std::path::Path) {
+        let previous = Connection::open(database_path).expect("open previous database");
+        previous
+            .execute_batch(
+                r#"
+                CREATE TABLE songs (
+                  song_key TEXT PRIMARY KEY,
+                  source_id TEXT,
+                  hash TEXT,
+                  title TEXT NOT NULL,
+                  artist TEXT NOT NULL DEFAULT '',
+                  album TEXT NOT NULL DEFAULT '',
+                  cover_url TEXT NOT NULL DEFAULT '',
+                  duration INTEGER NOT NULL DEFAULT 0,
+                  payload_json TEXT NOT NULL,
+                  updated_at INTEGER NOT NULL
+                );
+                CREATE TABLE play_history (
+                  account_id TEXT NOT NULL DEFAULT '',
+                  song_key TEXT NOT NULL,
+                  history_key TEXT NOT NULL,
+                  last_played_at INTEGER NOT NULL,
+                  play_count INTEGER NOT NULL DEFAULT 1,
+                  listened_ms INTEGER NOT NULL DEFAULT 0,
+                  PRIMARY KEY (account_id, song_key),
+                  UNIQUE (account_id, history_key),
+                  FOREIGN KEY (song_key) REFERENCES songs(song_key) ON DELETE CASCADE
+                );
+                CREATE TABLE listen_totals (
+                  account_id TEXT PRIMARY KEY,
+                  listened_ms INTEGER NOT NULL DEFAULT 0
+                );
+                INSERT INTO songs (
+                  song_key, source_id, hash, title, artist, album, cover_url,
+                  duration, payload_json, updated_at
+                ) VALUES (
+                  'mx:21', '21', 'hash-21', 'Account Song', 'Tester', '', '',
+                  180, '{"id":"21","mixSongId":21,"name":"Account Song","artist":"Tester"}', 900
+                );
+                INSERT INTO play_history (
+                  account_id, song_key, history_key, last_played_at, play_count, listened_ms
+                ) VALUES ('101', 'mx:21', '21:900', 900, 4, 3_600);
+                INSERT INTO listen_totals (account_id, listened_ms) VALUES ('101', 3_600);
+                "#,
+            )
+            .expect("write previous schema");
+    }
 
     #[test]
     fn plugin_backup_captures_committed_wal_data() {
@@ -1668,6 +2259,7 @@ mod tests {
 
     #[test]
     fn kv_batch_sets_deletes_and_rejects_partial_mutations() {
+        let _guard = test_db_lock();
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("clock")
@@ -1714,6 +2306,458 @@ mod tests {
             kv_get("password".to_string()).expect("read deleted password"),
             None
         );
+        close();
+        fs::remove_dir_all(root).expect("cleanup test directory");
+    }
+
+    #[test]
+    fn history_listen_time_accumulates_without_touching_play_count() {
+        let _guard = test_db_lock();
+        let root = temp_db_root("history-accumulate");
+        let database_path = root.join("storage.sqlite");
+        initialize(database_path.to_string_lossy().into_owned()).expect("initialize storage");
+
+        history_record_play(record_play_payload(42, 1_000)).expect("record play");
+        for expected_total in [1_000_i64, 2_000] {
+            let result: Value = serde_json::from_str(
+                &history_add_listen_time(add_listen_time_payload(42, 1_000))
+                    .expect("add listen time"),
+            )
+            .expect("add result json");
+            assert_eq!(result["updated"].as_i64(), Some(1));
+            // RETURNING 带回累加后的权威总值，前端用它覆盖本地缓存
+            assert_eq!(result["listenedMs"].as_i64(), Some(expected_total));
+        }
+        assert_eq!(listen_total(), 2_000);
+
+        let entries = history_entries();
+        let entry = entries.as_array().expect("entries array")[0].clone();
+        assert_eq!(entry["listenedMs"].as_i64(), Some(2_000));
+        // 快照里发音字段与顶层字段同步
+        assert_eq!(entry["song"]["listenedMs"].as_i64(), Some(2_000));
+        assert_eq!(entry["playCount"].as_i64(), Some(1));
+
+        close();
+        fs::remove_dir_all(root).expect("cleanup test directory");
+    }
+
+    #[test]
+    fn history_listen_time_ignores_unknown_song_and_non_positive_values() {
+        let _guard = test_db_lock();
+        let root = temp_db_root("history-unknown");
+        let database_path = root.join("storage.sqlite");
+        initialize(database_path.to_string_lossy().into_owned()).expect("initialize storage");
+
+        let missing: Value = serde_json::from_str(
+            &history_add_listen_time(add_listen_time_payload(7, 5_000)).expect("add listen time"),
+        )
+        .expect("add result json");
+        assert_eq!(missing["updated"].as_i64(), Some(0));
+        // 条目不存在也要计入终身累计：实际听过的时长不因条目缺失而丢弃
+        assert_eq!(missing["totalListenedMs"].as_i64(), Some(5_000));
+        assert_eq!(history_entries().as_array().expect("entries").len(), 0);
+
+        history_record_play(record_play_payload(7, 2_000)).expect("record play");
+        for listened_ms in [0_i64, -1_000] {
+            let result: Value = serde_json::from_str(
+                &history_add_listen_time(add_listen_time_payload(7, listened_ms))
+                    .expect("add listen time"),
+            )
+            .expect("add result json");
+            assert_eq!(result["updated"].as_i64(), Some(0));
+        }
+        assert_eq!(history_entries()[0]["listenedMs"].as_i64(), Some(0));
+        // 零/负时长不改变终身累计
+        assert_eq!(listen_total(), 5_000);
+
+        close();
+        fs::remove_dir_all(root).expect("cleanup test directory");
+    }
+
+    #[test]
+    fn history_record_play_preserves_accumulated_listen_time() {
+        let _guard = test_db_lock();
+        let root = temp_db_root("history-replay");
+        let database_path = root.join("storage.sqlite");
+        initialize(database_path.to_string_lossy().into_owned()).expect("initialize storage");
+
+        history_record_play(record_play_payload(9, 3_000)).expect("first play");
+        history_add_listen_time(add_listen_time_payload(9, 4_500)).expect("add listen time");
+        history_record_play(record_play_payload(9, 4_000)).expect("second play");
+
+        let entries = history_entries();
+        let entry = entries.as_array().expect("entries array")[0].clone();
+        assert_eq!(entry["playCount"].as_i64(), Some(2));
+        assert_eq!(entry["listenedMs"].as_i64(), Some(4_500));
+        // 再次记录播放不重复累加终身时长
+        assert_eq!(listen_total(), 4_500);
+
+        close();
+        fs::remove_dir_all(root).expect("cleanup test directory");
+    }
+
+    #[test]
+    fn history_record_play_keeps_known_source_and_unknown_does_not_overwrite() {
+        let _guard = test_db_lock();
+        let root = temp_db_root("history-source");
+        let database_path = root.join("storage.sqlite");
+        initialize(database_path.to_string_lossy().into_owned()).expect("initialize storage");
+
+        history_record_play(record_play_payload_with_source("0", 61, 1_000, 128))
+            .expect("record with source");
+        let entry = history_entries().as_array().expect("entries array")[0].clone();
+        assert_eq!(entry["source"].as_i64(), Some(128));
+
+        // 未知来源（0）不能把已记录的已知来源覆盖掉
+        history_record_play(record_play_payload_with_source("0", 61, 2_000, 0))
+            .expect("record without source");
+        let entry = history_entries().as_array().expect("entries array")[0].clone();
+        assert_eq!(entry["source"].as_i64(), Some(128));
+
+        history_record_play(record_play_payload_with_source("0", 61, 3_000, 2048))
+            .expect("record new source");
+        let entry = history_entries().as_array().expect("entries array")[0].clone();
+        assert_eq!(entry["source"].as_i64(), Some(2048));
+
+        close();
+        fs::remove_dir_all(root).expect("cleanup test directory");
+    }
+
+    #[test]
+    fn initialize_migrates_legacy_history_without_listened_ms_column() {
+        let _guard = test_db_lock();
+        let root = temp_db_root("history-migrate");
+        let database_path = root.join("storage.sqlite");
+
+        {
+            // 模拟旧版本数据库：play_history 没有 listened_ms 列
+            let legacy = Connection::open(&database_path).expect("open legacy database");
+            legacy
+                .execute_batch(
+                    r#"
+                    CREATE TABLE songs (
+                      song_key TEXT PRIMARY KEY,
+                      source_id TEXT,
+                      hash TEXT,
+                      title TEXT NOT NULL,
+                      artist TEXT NOT NULL DEFAULT '',
+                      album TEXT NOT NULL DEFAULT '',
+                      cover_url TEXT NOT NULL DEFAULT '',
+                      duration INTEGER NOT NULL DEFAULT 0,
+                      payload_json TEXT NOT NULL,
+                      updated_at INTEGER NOT NULL
+                    );
+                    CREATE TABLE play_history (
+                      song_key TEXT PRIMARY KEY,
+                      history_key TEXT NOT NULL UNIQUE,
+                      last_played_at INTEGER NOT NULL,
+                      play_count INTEGER NOT NULL DEFAULT 1
+                    );
+                    INSERT INTO songs (
+                      song_key, source_id, hash, title, artist, album, cover_url,
+                      duration, payload_json, updated_at
+                    ) VALUES (
+                      'mx:11', '11', 'hash-11', 'Legacy Song', 'Tester', '', '',
+                      180, '{"id":"11","mixSongId":11,"name":"Legacy Song","artist":"Tester"}', 500
+                    );
+                    INSERT INTO play_history (song_key, history_key, last_played_at, play_count)
+                    VALUES ('mx:11', '11:500', 500, 3);
+                    "#,
+                )
+                .expect("write legacy schema");
+        }
+
+        initialize(database_path.to_string_lossy().into_owned()).expect("migrate storage");
+        // 模拟前端首次访问：升级前的旧数据由当前账号接住，之后看不到别账号的历史
+        history_adopt_legacy(Some(r#"{"accountId":"0"}"#.to_string())).expect("adopt legacy");
+        let entries = history_entries();
+        let entry = entries.as_array().expect("entries array")[0].clone();
+        assert_eq!(entry["playCount"].as_i64(), Some(3));
+        assert_eq!(entry["listenedMs"].as_i64(), Some(0));
+        // 老库没有可回填的条目时长，终身累计从 0 起算
+        assert_eq!(listen_total(), 0);
+        // source 列随迁移补出，老数据回填为 0（来源未知）
+        assert_eq!(entry["source"].as_i64(), Some(0));
+        close();
+
+        // 再次启动：补列逻辑幂等，不报错也不重置数据
+        initialize(database_path.to_string_lossy().into_owned()).expect("reopen storage");
+        assert_eq!(history_entries()[0]["listenedMs"].as_i64(), Some(0));
+        assert_eq!(history_entries()[0]["source"].as_i64(), Some(0));
+        assert_eq!(listen_total(), 0);
+        close();
+
+        fs::remove_dir_all(root).expect("cleanup test directory");
+    }
+
+    #[test]
+    fn initialize_adds_source_column_to_account_isolated_history() {
+        let _guard = test_db_lock();
+        let root = temp_db_root("history-source-column");
+        let database_path = root.join("storage.sqlite");
+        write_account_history_database_without_source(&database_path);
+
+        initialize(database_path.to_string_lossy().into_owned()).expect("migrate storage");
+        // 旧行原样可读，补出的 source 列按默认值回填为 0（来源未知）
+        let entries = history_entries_for("101");
+        let entry = entries.as_array().expect("entries array")[0].clone();
+        assert_eq!(entry["playCount"].as_i64(), Some(4));
+        assert_eq!(entry["listenedMs"].as_i64(), Some(3_600));
+        assert_eq!(entry["source"].as_i64(), Some(0));
+
+        // 补列后的表可以正常记录已知来源
+        history_record_play(record_play_payload_with_source("101", 21, 1_500, 128))
+            .expect("record with source");
+        let entries = history_entries_for("101");
+        let entry = entries.as_array().expect("entries array")[0].clone();
+        assert_eq!(entry["playCount"].as_i64(), Some(5));
+        assert_eq!(entry["source"].as_i64(), Some(128));
+        close();
+
+        // 再次启动：补列逻辑幂等，不会把已记录的来源重置为 0
+        initialize(database_path.to_string_lossy().into_owned()).expect("reopen storage");
+        assert_eq!(history_entries_for("101")[0]["source"].as_i64(), Some(128));
+        close();
+
+        fs::remove_dir_all(root).expect("cleanup test directory");
+    }
+
+    #[test]
+    fn history_lifetime_total_survives_prune_removal_and_clear() {
+        let _guard = test_db_lock();
+        let root = temp_db_root("history-lifetime");
+        let database_path = root.join("storage.sqlite");
+        initialize(database_path.to_string_lossy().into_owned()).expect("initialize storage");
+
+        history_record_play(record_play_payload(31, 1_000)).expect("record play");
+        let first: Value = serde_json::from_str(
+            &history_add_listen_time(add_listen_time_payload(31, 1_500)).expect("add listen time"),
+        )
+        .expect("add result json");
+        assert_eq!(first["totalListenedMs"].as_i64(), Some(1_500));
+
+        // 播放新歌触发上限裁剪：旧条目被删，终身累计不受影响
+        history_record_play(format!(
+            r#"{{"song":{},"playedAt":2000,"maxEntries":1}}"#,
+            song_payload(32)
+        ))
+        .expect("record second play");
+        assert_eq!(history_entries().as_array().expect("entries").len(), 1);
+        assert_eq!(listen_total(), 1_500);
+
+        // 条目已不存在时仍继续累加终身时长，但不会重建条目
+        let after_prune: Value = serde_json::from_str(
+            &history_add_listen_time(add_listen_time_payload(31, 500)).expect("add listen time"),
+        )
+        .expect("add result json");
+        assert_eq!(after_prune["updated"].as_i64(), Some(0));
+        assert_eq!(after_prune["totalListenedMs"].as_i64(), Some(2_000));
+
+        // 用户手动删除条目同样不影响终身累计
+        history_remove_entries(r#"{"historyKeys":["32:2000"]}"#.to_string()).expect("remove entry");
+        assert_eq!(history_entries().as_array().expect("entries").len(), 0);
+        assert_eq!(listen_total(), 2_000);
+
+        // 清空历史也不清空终身累计
+        history_clear(None).expect("clear history");
+        assert_eq!(history_entries().as_array().expect("entries").len(), 0);
+        assert_eq!(listen_total(), 2_000);
+
+        close();
+        fs::remove_dir_all(root).expect("cleanup test directory");
+    }
+
+    #[test]
+    fn initialize_backfills_lifetime_total_from_existing_entries() {
+        let _guard = test_db_lock();
+        let root = temp_db_root("history-backfill");
+        let database_path = root.join("storage.sqlite");
+        initialize(database_path.to_string_lossy().into_owned()).expect("initialize storage");
+
+        history_record_play(record_play_payload(51, 1_000)).expect("record play");
+        history_add_listen_time(add_listen_time_payload(51, 2_500)).expect("add listen time");
+        assert_eq!(listen_total(), 2_500);
+        close();
+
+        {
+            // 模拟本特性早期版本：条目已有累计时长，但还没有终身累计行
+            let raw = Connection::open(&database_path).expect("open raw database");
+            raw.execute("DELETE FROM listen_totals", [])
+                .expect("drop lifetime row");
+        }
+
+        initialize(database_path.to_string_lossy().into_owned()).expect("reopen storage");
+        history_adopt_legacy(Some(r#"{"accountId":"0"}"#.to_string())).expect("adopt legacy");
+        // 首启回填用条目之和作为起点，避免升级后统计卡回落
+        assert_eq!(listen_total(), 2_500);
+        history_add_listen_time(add_listen_time_payload(51, 500)).expect("add listen time");
+        assert_eq!(listen_total(), 3_000);
+
+        close();
+        fs::remove_dir_all(root).expect("cleanup test directory");
+    }
+
+    #[test]
+    fn history_and_lifetime_are_isolated_between_accounts() {
+        let _guard = test_db_lock();
+        let root = temp_db_root("history-accounts");
+        let database_path = root.join("storage.sqlite");
+        initialize(database_path.to_string_lossy().into_owned()).expect("initialize storage");
+
+        history_record_play(record_play_payload_for("101", 61, 1_000, 1000)).expect("record A");
+        history_add_listen_time(add_listen_time_payload_for("101", 61, 2_000)).expect("listen A");
+        assert_eq!(history_entries_for("101").as_array().expect("A").len(), 1);
+        // 另一账号看不到 A 的历史与终身累计
+        assert_eq!(history_entries_for("202").as_array().expect("B").len(), 0);
+        assert_eq!(listen_total_for("101"), 2_000);
+        assert_eq!(listen_total_for("202"), 0);
+
+        // 两个账号记录同一首歌：各自独立计数，互不覆盖
+        history_record_play(record_play_payload_for("202", 61, 1_500, 1000)).expect("record B");
+        let a = history_entries_for("101");
+        let b = history_entries_for("202");
+        assert_eq!(a[0]["playCount"].as_i64(), Some(1));
+        assert_eq!(b[0]["playCount"].as_i64(), Some(1));
+        assert_eq!(a[0]["lastPlayedAt"].as_i64(), Some(1_000));
+        assert_eq!(b[0]["lastPlayedAt"].as_i64(), Some(1_500));
+
+        // A 删除/清空只作用于自己，B 的条目不受影响
+        history_remove_entries(r#"{"accountId":"101","historyKeys":["61:1000"]}"#.to_string())
+            .expect("remove A");
+        assert_eq!(history_entries_for("101").as_array().expect("A").len(), 0);
+        assert_eq!(history_entries_for("202").as_array().expect("B").len(), 1);
+        history_clear(Some(r#"{"accountId":"101"}"#.to_string())).expect("clear A");
+        assert_eq!(history_entries_for("202").as_array().expect("B").len(), 1);
+        // 清空 A 不影响 A 自己的终身累计（既有语义），更不影响 B
+        assert_eq!(listen_total_for("101"), 2_000);
+        assert_eq!(listen_total_for("202"), 0);
+
+        close();
+        fs::remove_dir_all(root).expect("cleanup test directory");
+    }
+
+    #[test]
+    fn legacy_history_adopts_to_first_visiting_account_without_leaking() {
+        let _guard = test_db_lock();
+        let root = temp_db_root("history-adopt");
+        let database_path = root.join("storage.sqlite");
+        write_legacy_history_database(&database_path);
+
+        initialize(database_path.to_string_lossy().into_owned()).expect("migrate storage");
+        // 未过户前任何账号都读不到旧数据（空账号不参与普通读写）
+        assert_eq!(history_entries_for("101").as_array().expect("101").len(), 0);
+        assert_eq!(listen_total_for("101"), 0);
+
+        history_adopt_legacy(Some(r#"{"accountId":"101"}"#.to_string())).expect("adopt 101");
+        assert_eq!(history_entries_for("101").as_array().expect("101").len(), 1);
+        assert_eq!(history_entries_for("101")[0]["playCount"].as_i64(), Some(2));
+        assert_eq!(listen_total_for("101"), 1_200);
+
+        // 再次 adopt（换账号）没有旧数据可接，不会把 101 的历史泄露给 202
+        history_adopt_legacy(Some(r#"{"accountId":"202"}"#.to_string())).expect("adopt 202");
+        assert_eq!(history_entries_for("202").as_array().expect("202").len(), 0);
+        assert_eq!(listen_total_for("202"), 0);
+        // 重复 adopt 幂等
+        history_adopt_legacy(Some(r#"{"accountId":"101"}"#.to_string())).expect("adopt again");
+        assert_eq!(history_entries_for("101").as_array().expect("101").len(), 1);
+        assert_eq!(listen_total_for("101"), 1_200);
+
+        close();
+        fs::remove_dir_all(root).expect("cleanup test directory");
+    }
+
+    #[test]
+    fn legacy_adoption_merges_with_existing_account_history() {
+        let _guard = test_db_lock();
+        let root = temp_db_root("history-adopt-merge");
+        let database_path = root.join("storage.sqlite");
+        write_legacy_history_database(&database_path);
+
+        initialize(database_path.to_string_lossy().into_owned()).expect("migrate storage");
+        // 该账号在过户前已有同一首歌的较新条目（例如降级后再升级）
+        history_record_play(record_play_payload_for("101", 77, 2_000, 1000))
+            .expect("record new entry");
+        history_adopt_legacy(Some(r#"{"accountId":"101"}"#.to_string())).expect("adopt 101");
+
+        let entries = history_entries_for("101");
+        let entry = entries.as_array().expect("101 entries")[0].clone();
+        // 次数/时长累加、播放时间取较新值，不整行覆盖账号现有条目
+        assert_eq!(entry["playCount"].as_i64(), Some(3));
+        assert_eq!(entry["listenedMs"].as_i64(), Some(1_200));
+        assert_eq!(entry["lastPlayedAt"].as_i64(), Some(2_000));
+        assert_eq!(entry["historyKey"].as_str(), Some("77:2000"));
+        assert_eq!(listen_total_for("101"), 1_200);
+
+        close();
+        fs::remove_dir_all(root).expect("cleanup test directory");
+    }
+
+    #[test]
+    fn playback_queue_usage_is_stored_per_account_and_cascades_on_removal() {
+        let _guard = test_db_lock();
+        let root = temp_db_root("queue-usage");
+        let database_path = root.join("storage.sqlite");
+        initialize(database_path.to_string_lossy().into_owned()).expect("initialize storage");
+
+        let queue_payload = |usage: Value| {
+            json!({
+                "queue": {
+                    "id": "queue:playlist:1",
+                    "title": "One",
+                    "subtitle": "",
+                    "coverUrl": "",
+                    "type": "playlist",
+                    "songs": [],
+                    "filteredInvalidCount": 0,
+                    "queuedNextTrackIds": [],
+                    "currentTrackId": null,
+                    "createdAt": 1,
+                    "updatedAt": 2,
+                    "dynamic": false,
+                    "meta": {},
+                    "usageByAccount": usage,
+                },
+                "activeQueueId": "queue:playlist:1",
+                "lastNonFmQueueId": "queue:playlist:1",
+            })
+            .to_string()
+        };
+        let snapshot_queue = || -> Value {
+            let snapshot: Value = serde_json::from_str(
+                &playback_get_snapshot(Some(true)).expect("read playback snapshot"),
+            )
+            .expect("snapshot json");
+            snapshot["queues"].as_array().expect("queues")[0].clone()
+        };
+
+        playback_replace_queue(queue_payload(json!({"101": 7, "202": 9}))).expect("replace queue");
+        let queue = snapshot_queue();
+        assert_eq!(queue["usageByAccount"]["101"].as_i64(), Some(7));
+        assert_eq!(queue["usageByAccount"]["202"].as_i64(), Some(9));
+
+        // 账号 101 重新使用后只更新自己的序号，另一个账号保持不变
+        playback_update_queue_meta(queue_payload(json!({"101": 11, "202": 9})))
+            .expect("update queue meta");
+        let queue = snapshot_queue();
+        assert_eq!(queue["usageByAccount"]["101"].as_i64(), Some(11));
+        assert_eq!(queue["usageByAccount"]["202"].as_i64(), Some(9));
+
+        // 旧快照携带较小的序号不会让“最近常听”的顺序回退
+        playback_update_queue_meta(queue_payload(json!({"101": 3, "202": 9})))
+            .expect("stale update");
+        let queue = snapshot_queue();
+        assert_eq!(queue["usageByAccount"]["101"].as_i64(), Some(11));
+
+        // 队列删除时使用记录随外键级联清空，重建同名队列不会带出旧账号数据
+        playback_remove_queue(json!({"queueId": "queue:playlist:1"}).to_string())
+            .expect("remove queue");
+        playback_replace_queue(queue_payload(json!({}))).expect("recreate queue");
+        let queue = snapshot_queue();
+        assert!(queue["usageByAccount"]
+            .as_object()
+            .expect("usage object")
+            .is_empty());
+
         close();
         fs::remove_dir_all(root).expect("cleanup test directory");
     }

@@ -8,7 +8,9 @@ import { refreshNetworkSettingsFromStorage } from '../networkSettings';
 import { getPersistedRendererSettings } from '../storage/persistedStores';
 import type { NetworkSettings } from '../../shared/network';
 import type { TrackTransitionPlaybackInfo } from '../../shared/trackTransition';
+import type { MediaCapabilitiesInfo } from '../../shared/mediaCapabilities';
 import { resolveNativeProxyUrls } from '../networkPolicy';
+import { getDohResolverUrls } from '../dohResolver';
 import type { AudioEffectPlaybackOptions } from '../../shared/audio';
 import { normalizeConvolutionMix } from '../../shared/audioEffectSupport';
 import { registerNativeLogHandler } from '../native/logging';
@@ -236,6 +238,7 @@ interface PlayerAddonEvent {
   transition?: TrackTransitionPlaybackInfo;
   duration?: number;
   state?: PlayerState;
+  capabilities?: MediaCapabilitiesInfo;
   reason?: string;
   message?: string;
   errorCode?: PlayerErrorCode;
@@ -310,6 +313,7 @@ interface PlayerAddon {
     networkTimeoutSecs?: number;
     playbackStallTimeoutSecs?: number;
     httpProxy?: string;
+    userAgent?: string;
   }): void;
   destroy(): void;
   registerLogHandler?: (
@@ -382,6 +386,14 @@ interface PlayerAddon {
   setNetworkTimeout(seconds: number): void;
   setHttpProxy(proxy: string): void;
   setHttpProxies(proxies: string[]): void;
+  /** 旧 .node 产物无此方法，可选调用 */
+  setDohUrl?(url: string): void;
+  /** 新版优先使用地址列表；旧 .node 产物回退到 setDohUrl 的首个地址 */
+  setDohUrls?(urls: string[]): void;
+  /** 清空原生播放器共享的 DoH 解析缓存；旧 .node 产物无此方法，可选调用 */
+  clearDohCache?(): void;
+  /** 旧 .node 产物无此方法，可选调用 */
+  setUserAgent?(userAgent: string): void;
   configureSpectrum(options?: unknown): { available: boolean; running: boolean; reason?: string };
   getSpectrumStatus(): { available: boolean; running: boolean; reason?: string };
   getSpectrumSnapshot(): Promise<unknown>;
@@ -470,8 +482,14 @@ export class PlayerController extends EventEmitter {
     audioTrackId: 0,
   };
 
+  private resolvedAddonPath: string | null = null;
+
   get available(): boolean {
-    return this.resolveAddonPath() !== null;
+    // 只缓存解析成功的结果；失败不缓存，运行期安装/解压出 addon 后仍能重新探测。
+    if (this.resolvedAddonPath === null) {
+      this.resolvedAddonPath = this.resolveAddonPath();
+    }
+    return this.resolvedAddonPath !== null;
   }
 
   get currentState(): PlayerState {
@@ -552,10 +570,13 @@ export class PlayerController extends EventEmitter {
       // Applied per URL before the native source is opened so system/PAC bypass
       // rules are resolved consistently with Chromium.
       httpProxy: '',
+      userAgent: networkSettings.playerUserAgent,
     });
     log.info('[PlayerController]', 'native audio cache configured', {
       ...audioConfig,
     });
+    // 首次 getTrackList 可能早于任何 loadFile，需要在初始化时立即下发 DoH。
+    this.syncNativeDohUrls(this.addon);
     if (this.transitionSettings) {
       try {
         this.addon.setTransitionSettings(this.transitionSettings);
@@ -637,6 +658,7 @@ export class PlayerController extends EventEmitter {
       (this.activeTrackSeq === 0 || this.activeTrackSeq === seq);
     const proxies = await resolveNativeProxyUrls(url);
     if (!isCurrent()) throw new Error('Source switch was superseded');
+    this.syncNativeDohUrls(this.getAddonOrThrow());
     this.getAddonOrThrow().setHttpProxies(proxies);
     let result: [number, number];
     try {
@@ -883,11 +905,33 @@ export class PlayerController extends EventEmitter {
     const targetUrl = /^https?:\/\//i.test(this.state.path || '')
       ? String(this.state.path)
       : 'https://gateway.kugou.com/';
+    this.syncNativeDohUrls(addon);
     addon.setHttpProxies(await resolveNativeProxyUrls(targetUrl));
     addon.setNetworkTimeout(settings.playerNetworkTimeoutSecs);
+    addon.setUserAgent?.(settings.playerUserAgent);
+  }
+
+  /** 将当前 DoH 地址列表同步到原生播放器；旧 .node 不支持列表时退回首个地址。 */
+  private syncNativeDohUrls(addon: PlayerAddon): void {
+    const urls = getDohResolverUrls();
+    if (addon.setDohUrls) {
+      addon.setDohUrls(urls);
+      return;
+    }
+    addon.setDohUrl?.(urls[0] ?? '');
+  }
+
+  /** 清空原生播放器共享的 DoH 解析缓存；系统唤醒后调用，避免沿用睡眠前的解析结果。 */
+  clearNativeDohCache(): void {
+    try {
+      this.addon?.clearDohCache?.();
+    } catch (error) {
+      log.warn('[PlayerController] failed to clear native DoH cache', error);
+    }
   }
 
   private async applyProxyForUrl(url: string): Promise<void> {
+    this.syncNativeDohUrls(this.getAddonOrThrow());
     this.getAddonOrThrow().setHttpProxies(await resolveNativeProxyUrls(url));
   }
 
@@ -895,6 +939,7 @@ export class PlayerController extends EventEmitter {
     const proxies = await resolveNativeProxyUrls(url);
     if (this.pendingLoadSeq !== seq) return;
     const addon = this.getAddonOrThrow();
+    this.syncNativeDohUrls(addon);
     addon.setHttpProxies(proxies);
     await addon.loadFile(url, seq);
     this.acceptCompletedLoad(seq);
@@ -904,6 +949,7 @@ export class PlayerController extends EventEmitter {
     const proxies = await resolveNativeProxyUrls(url);
     if (this.pendingLoadSeq !== seq) return;
     const addon = this.getAddonOrThrow();
+    this.syncNativeDohUrls(addon);
     addon.setHttpProxies(proxies);
     await addon.loadMkvTrack(url, trackId, seq);
     this.acceptCompletedLoad(seq);
@@ -1082,6 +1128,7 @@ export class PlayerController extends EventEmitter {
           generation: event.generation,
           // Song transitions start the incoming track at its cue point.
           transition: event.transition,
+          capabilities: event.capabilities,
           startTime:
             typeof event.time === 'number' && Number.isFinite(event.time) ? event.time : undefined,
         });

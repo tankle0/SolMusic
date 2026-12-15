@@ -24,13 +24,16 @@ pub(crate) use cpal_shared::fill_output_reusing;
 
 pub(crate) type OutputStartSender = SyncSender<Result<(), String>>;
 
+/// 输出线程在启动中途被弃用（设备切换 / 启动看门狗超时）时回报给确认通道的消息。
+pub(crate) const OUTPUT_START_CANCELLED_MESSAGE: &str = "audio output startup was cancelled";
+
 #[derive(Clone, Debug)]
 pub(crate) struct OutputStopToken {
     stopped: Arc<AtomicBool>,
 }
 
 impl OutputStopToken {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             stopped: Arc::new(AtomicBool::new(false)),
         }
@@ -51,7 +54,7 @@ pub(crate) struct AudioOutputHandle {
 }
 
 impl AudioOutputHandle {
-    fn new(stop: OutputStopToken, thread: JoinHandle<()>) -> Self {
+    pub(crate) fn new(stop: OutputStopToken, thread: JoinHandle<()>) -> Self {
         Self {
             stop,
             thread: Some(thread),
@@ -273,6 +276,21 @@ pub(crate) fn output_buffer_mode_for_frames(frames: u32) -> String {
     }
 }
 
+/// 进程内已成功初始化、尚未释放的 WASAPI 输出流数量（诊断用；其他后端恒为 0）。
+/// 注意口径：仍卡在 `Initialize` 里的 client 不计入，这类情况由启动探针的
+/// `gate_holder_age_ms` 反映，两者配合才能区分「上一代流占着端点」与
+/// 「端点本身初始化慢」。
+pub(crate) fn live_output_stream_count() -> u32 {
+    #[cfg(target_os = "windows")]
+    {
+        wasapi::live_output_stream_count()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        0
+    }
+}
+
 pub(crate) fn is_disconnect_recovery_reason(reason: &str) -> bool {
     reason == "device-not-available" || reason == "stream-invalidated"
 }
@@ -417,10 +435,7 @@ pub(crate) fn output_start_was_cancelled(
     if !stop.should_stop(shared) {
         return false;
     }
-    report_output_start(
-        start_notify,
-        Err("audio output startup was cancelled".to_string()),
-    );
+    report_output_start(start_notify, Err(OUTPUT_START_CANCELLED_MESSAGE.to_string()));
     true
 }
 
@@ -447,6 +462,32 @@ fn service_wasapi_event<E>(
         write(frames)?;
     }
     Ok(buffer_frames)
+}
+
+/// 输出设备被其他程序占用时按固定间隔重试，其余结果原样返回。
+///
+/// Linux 上 PipeWire / PulseAudio 在最后一个流断开后要空闲数秒才会挂起并释放声卡，
+/// 刚停掉共享输出就切独占时设备多半还是 busy。等待由调用方注入、错误类型泛型，
+/// 不依赖 ALSA，便于在全平台钉住重试语义。
+#[cfg(any(target_os = "linux", test))]
+fn retry_while_busy<T, E>(
+    max_attempts: u32,
+    mut attempt: impl FnMut() -> Result<T, E>,
+    mut is_busy: impl FnMut(&E) -> bool,
+    mut wait: impl FnMut(),
+) -> Result<T, E> {
+    let mut remaining = max_attempts.max(1);
+    loop {
+        let err = match attempt() {
+            Ok(value) => return Ok(value),
+            Err(err) => err,
+        };
+        remaining -= 1;
+        if remaining == 0 || !is_busy(&err) {
+            return Err(err);
+        }
+        wait();
+    }
 }
 
 #[cfg(test)]
@@ -515,6 +556,87 @@ mod tests {
         );
         assert_eq!(result, Err("buffer unavailable"));
         assert_eq!(writes, 1);
+    }
+
+    #[test]
+    fn busy_device_is_retried_until_it_is_released() {
+        let mut attempts = 0;
+        let mut waits = 0;
+        // 模拟 PipeWire 默认约 5 s 的空闲挂起：前 52 次都 busy，第 53 次才拿到设备
+        let opened = retry_while_busy(
+            60,
+            || {
+                attempts += 1;
+                if attempts < 53 {
+                    Err("busy")
+                } else {
+                    Ok(())
+                }
+            },
+            |err| *err == "busy",
+            || waits += 1,
+        );
+
+        assert_eq!(opened, Ok(()));
+        assert_eq!(attempts, 53);
+        assert_eq!(waits, 52);
+    }
+
+    #[test]
+    fn busy_device_gives_up_with_the_busy_error() {
+        let mut attempts = 0;
+        let mut waits = 0;
+        let result = retry_while_busy(
+            3,
+            || {
+                attempts += 1;
+                Err::<(), _>("busy")
+            },
+            |err| *err == "busy",
+            || waits += 1,
+        );
+
+        assert_eq!(result, Err("busy"));
+        assert_eq!(attempts, 3);
+        assert_eq!(waits, 2);
+    }
+
+    #[test]
+    fn device_errors_other_than_busy_are_not_retried() {
+        for attempts_allowed in [1, 60] {
+            let mut attempts = 0;
+            let mut waits = 0;
+            let result = retry_while_busy(
+                attempts_allowed,
+                || {
+                    attempts += 1;
+                    Err::<(), _>("no such device")
+                },
+                |err| *err == "busy",
+                || waits += 1,
+            );
+
+            assert_eq!(result, Err("no such device"));
+            assert_eq!(attempts, 1);
+            assert_eq!(waits, 0);
+        }
+    }
+
+    #[test]
+    fn busy_retry_still_attempts_once_without_a_budget() {
+        let mut attempts = 0;
+        let result = retry_while_busy(
+            0,
+            || {
+                attempts += 1;
+                Err::<(), _>("busy")
+            },
+            |err| *err == "busy",
+            || panic!("没有等待预算时不应等待"),
+        );
+
+        assert_eq!(result, Err("busy"));
+        assert_eq!(attempts, 1);
     }
 
     #[test]

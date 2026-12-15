@@ -6,12 +6,14 @@ import type { Song } from '@/models/song';
 import { resolvePluginLyric } from '@/plugins/lyrics';
 import { convertLyricLinesForDisplay } from '@/services/opencc';
 import { useThemeStore } from './theme';
+import { LYRIC_PAGE_INK, resolveLyricPageIsDark, useSettingStore } from './setting';
 import { normalizeGlobalLyricOffsetMs, normalizeLyricOffsetMs } from '../../shared/lyricOffset';
 import { resolveMaskedMetadata } from '../../shared/embeddedMetadata';
 import {
   normalizeLyricTextConversionMode,
   type LyricTextConversionMode,
 } from '../../shared/opencc';
+import type { LyricLinePayload } from '../../shared/lyrics';
 
 export interface LyricCharacter {
   text: string;
@@ -55,6 +57,37 @@ export interface LyricLine {
   // 注音配对：音译标注在主歌词每个字上方时使用
   rubyUnits?: LyricRubyUnit[];
 }
+
+const toLyricCharacter = (char: LyricLinePayload['characters'][number]): LyricCharacter => ({
+  text: char.text,
+  startTime: char.startTime,
+  endTime: char.endTime,
+  highlighted: false,
+});
+
+/**
+ * 快照里传的是 shared 类型的歌词（只有时间与文本），逐字高亮是渲染进程自己的运行态。
+ * 只读镜像窗口收到快照后按这张表还原成本地 LyricLine，初始都没有高亮。
+ */
+export const lyricLinesFromPayload = (lines: readonly LyricLinePayload[]): LyricLine[] =>
+  lines.map((line) => ({
+    time: line.time,
+    text: line.text,
+    translated: line.translated,
+    romanized: line.romanized,
+    characters: line.characters.map(toLyricCharacter),
+    charactersEstimated: line.charactersEstimated,
+    translatedCharacters: line.translatedCharacters?.map(toLyricCharacter),
+    romanizedCharacters: line.romanizedCharacters?.map(toLyricCharacter),
+    rubyUnits: line.rubyUnits?.map((unit) => ({
+      text: unit.text,
+      ruby: unit.ruby,
+      startTime: unit.startTime,
+      endTime: unit.endTime,
+      charStart: unit.charStart,
+      chars: unit.chars.map(toLyricCharacter),
+    })),
+  }));
 
 export type LyricsMode = 'none' | 'translation' | 'romanization' | 'both';
 
@@ -192,6 +225,18 @@ const compactCandidate = (candidate: LyricSearchCandidate): ManualLyricSelection
   nickname: candidate.nickname,
   adjust: candidate.adjust,
 });
+
+/** 按歌曲 hash 记录的持久化 map 容量上限：这些 map 随使用只增不减，超出即淘汰最早写入的条目。 */
+const PERSISTED_LYRIC_MAP_LIMIT = 512;
+
+const setPersistedLyricMapEntry = <T>(map: Record<string, T>, key: string, value: T): void => {
+  map[key] = value;
+  const keys = Object.keys(map);
+  const overflow = keys.length - PERSISTED_LYRIC_MAP_LIMIT;
+  if (overflow <= 0) return;
+  // Record 的字符串键按插入序排列（重复写入不改变位置），移除最早的 overflow 条即可
+  for (let i = 0; i < overflow; i += 1) delete map[keys[i]];
+};
 
 // 保持接口返回的原始顺序
 const sortCandidates = (candidates: LyricSearchCandidate[]): LyricSearchCandidate[] => candidates;
@@ -599,14 +644,25 @@ const getSecondaryText = (line: LyricLine, mode: LyricsMode): string => {
 
 // 播放页歌词默认颜色
 export const DEFAULT_LYRIC_PLAYED_COLOR = '#31cfa1';
-export const DEFAULT_LYRIC_UNPLAYED_COLOR = '#ffffff';
+/** 浅色歌词页的默认已播放色：品牌绿等色相加深（#31cfa1 对浅背景对比度仅 ~1.8:1，
+ * normalizeAccent 的浅色带 [0.42,0.55] 对它无调整效果，需显式加深常量）。 */
+const DEFAULT_LYRIC_PLAYED_COLOR_LIGHT = '#0e8f66';
+const DEFAULT_LYRIC_UNPLAYED_COLOR = '#ffffff';
+/** 浅色歌词页的默认未播放色：深色文字保证浅背景可读。 */
+const DEFAULT_LYRIC_UNPLAYED_COLOR_LIGHT = LYRIC_PAGE_INK;
 export const LYRIC_COVER_COLOR_VALUE = '__cover__';
+
+/** 歌词页当前是否深色（外观模式设置 + 主程序主题共同决定）。供取色器等场景复用。 */
+export const currentLyricPageIsDark = (): boolean => {
+  const settingStore = useSettingStore();
+  const themeStore = useThemeStore();
+  return resolveLyricPageIsDark(settingStore.lyricPageAppearanceMode, themeStore.isDark);
+};
 
 const resolveLyricColor = (value: string, fallback: string): string => {
   if (value === LYRIC_COVER_COLOR_VALUE) {
     const themeStore = useThemeStore();
-    // Lyrics have a dark backdrop regardless of the application theme.
-    return getNormalizedAccent(themeStore.coverColor || DEFAULT_ACCENT, true);
+    return getNormalizedAccent(themeStore.coverColor || DEFAULT_ACCENT, currentLyricPageIsDark());
   }
   return value || fallback;
 };
@@ -894,6 +950,11 @@ const parseLyricDetailPayload = (
 export const DEFAULT_LYRIC_FILTER_PATTERN =
   '^(作词|作曲|编曲|制作人|录音|混音|母带|出品|发行|企划|监制|和声|吉他|贝斯|鼓|键盘|弦乐|词|曲|编|唱片|OP|SP|原唱|翻唱|许可|音乐人|纯音乐|宣推|协作推广|策划|统筹|营销|推广|制作|配唱|和音|弦乐编写|人声录音|人声编辑)[：:]|^(Lyrics|Composed|Produced|Written|Arranged|Mixed|Mastered|Recorded|Performed) by[：:]|^[『「【].*[』」】]$|未经著作权人许可|不得翻唱|翻录或使用|听歌就在';
 
+// 已编译歌词过滤正则缓存：buildFilteredLyricEntries/resolveVisibleLyricIndex 会对每行调用本函数，
+// 同一 pattern 反复 new RegExp 是行切换热路径上的重复编译；编译失败的 pattern 也缓存，避免每行抛异常。
+const lyricFilterRegexCache = new Map<string, RegExp | null>();
+const LYRIC_FILTER_REGEX_CACHE_LIMIT = 16;
+
 /**
  * 测试歌词行是否应被过滤
  * @param text 歌词文本
@@ -903,11 +964,19 @@ export const DEFAULT_LYRIC_FILTER_PATTERN =
 export function testLyricFilter(text: string, enabled: boolean, pattern: string): boolean {
   if (!enabled || !text) return false;
   const effectivePattern = pattern.trim() || DEFAULT_LYRIC_FILTER_PATTERN;
-  try {
-    return new RegExp(effectivePattern).test(text);
-  } catch {
-    return false;
+  let regex = lyricFilterRegexCache.get(effectivePattern);
+  if (regex === undefined) {
+    try {
+      regex = new RegExp(effectivePattern);
+    } catch {
+      regex = null;
+    }
+    if (lyricFilterRegexCache.size >= LYRIC_FILTER_REGEX_CACHE_LIMIT) {
+      lyricFilterRegexCache.clear();
+    }
+    lyricFilterRegexCache.set(effectivePattern, regex);
   }
+  return regex ? regex.test(text) : false;
 }
 
 // 同一歌曲及匹配信息的在途请求去重：避免 playTrack 与歌词页 watch 各自触发，
@@ -942,6 +1011,35 @@ const rememberLyricResult = (key: string, value: CachedLyricResult) => {
     const oldestKey = lyricResultCache.keys().next().value;
     if (!oldestKey) break;
     lyricResultCache.delete(oldestKey);
+  }
+};
+
+// 候选歌词缓存:每条是完整解析结果(数十行歌词对象),规模可观。放在模块级
+// 而非 $state,避免被 Pinia $subscribe / deep watch 每次行切换都全量遍历
+// (行切换卡顿根因,见 docs/2026-11-01-folia-line-switch-jank-rca.md)。
+// UI 不直接绑定这两个缓存,均经 resolveCandidateDetail / previewCandidate 读取。
+const CANDIDATE_CACHE_LIMIT = 128;
+const candidateDetailStoreMap = new Map<string, LyricDetailResponse | null>();
+const candidatePreviewStoreMap = new Map<string, ParsedLyricPreview | null>();
+
+// 两个缓存按同 key 成对写入(见 resolveCandidateDetail),故成对淘汰最老条目。
+const rememberCandidateCache = (
+  key: string,
+  detail: LyricDetailResponse | null,
+  preview: ParsedLyricPreview | null,
+) => {
+  if (!key) return;
+  if (candidateDetailStoreMap.has(key)) {
+    candidateDetailStoreMap.delete(key);
+    candidatePreviewStoreMap.delete(key);
+  }
+  candidateDetailStoreMap.set(key, detail);
+  candidatePreviewStoreMap.set(key, preview);
+  while (candidateDetailStoreMap.size > CANDIDATE_CACHE_LIMIT) {
+    const oldestKey = candidateDetailStoreMap.keys().next().value;
+    if (!oldestKey) break;
+    candidateDetailStoreMap.delete(oldestKey);
+    candidatePreviewStoreMap.delete(oldestKey);
   }
 };
 
@@ -983,8 +1081,8 @@ export const useLyricStore = defineStore('lyric', {
     candidateMatchKey: '',
     candidateRequestSerial: 0,
     candidates: [] as LyricSearchCandidate[],
-    candidatePreviewMap: {} as Record<string, ParsedLyricPreview | null>,
-    candidateDetailMap: {} as Record<string, LyricDetailResponse | null>,
+    // 候选缓存写入计数:缓存本体在模块级(非响应式),组件用本标量建立更新依赖
+    candidateCacheRevision: 0,
     autoCandidateKey: '',
     currentCandidateKey: '',
     manualLyricMap: {} as Record<string, ManualLyricSelection>,
@@ -1010,9 +1108,17 @@ export const useLyricStore = defineStore('lyric', {
       return normalizeGlobalLyricOffsetMs(this.globalTimeOffsetMs) + this.currentTrackTimeOffset;
     },
     effectivePlayedColor: (state) =>
-      resolveLyricColor(state.playedColor, DEFAULT_LYRIC_PLAYED_COLOR),
+      resolveLyricColor(
+        state.playedColor,
+        currentLyricPageIsDark() ? DEFAULT_LYRIC_PLAYED_COLOR : DEFAULT_LYRIC_PLAYED_COLOR_LIGHT,
+      ),
     effectiveUnplayedColor: (state) =>
-      resolveLyricColor(state.unplayedColor, DEFAULT_LYRIC_UNPLAYED_COLOR),
+      resolveLyricColor(
+        state.unplayedColor,
+        currentLyricPageIsDark()
+          ? DEFAULT_LYRIC_UNPLAYED_COLOR
+          : DEFAULT_LYRIC_UNPLAYED_COLOR_LIGHT,
+      ),
     // 兼容旧代码
     secondaryEnabled: (state) => state.wantTranslation || state.wantRomanization,
     canShowSecondary: (state) => state.hasTranslation || state.hasRomanization,
@@ -1139,7 +1245,7 @@ export const useLyricStore = defineStore('lyric', {
       const current = this.currentTrackTimeOffset;
       if (!Number.isFinite(deltaMs)) return current;
       const next = normalizeLyricOffsetMs(current + deltaMs);
-      this.timeOffsetMap[this.loadedHash] = next;
+      setPersistedLyricMapEntry(this.timeOffsetMap, this.loadedHash, next);
       return next;
     },
     // 重置当前歌曲的歌词时间偏移
@@ -1200,7 +1306,7 @@ export const useLyricStore = defineStore('lyric', {
       const normalizedHash = hash.trim();
       if (!normalizedHash || !this.useEmbeddedLyric(normalizedHash, content)) return false;
       delete this.manualLyricMap[normalizedHash];
-      this.embeddedLyricSelectionMap[normalizedHash] = true;
+      setPersistedLyricMapEntry(this.embeddedLyricSelectionMap, normalizedHash, true);
       return true;
     },
     parseLyricContent(
@@ -1308,8 +1414,8 @@ export const useLyricStore = defineStore('lyric', {
       this.candidateHash = normalizedHash;
       this.candidateMatchKey = matchKey;
       this.candidates = orderedCandidates;
-      this.candidatePreviewMap = {};
-      this.candidateDetailMap = {};
+      candidateDetailStoreMap.clear();
+      candidatePreviewStoreMap.clear();
       this.autoCandidateKey = autoCandidate ? getLyricCandidateKey(autoCandidate) : '';
       if (options?.hydratePreviews) await this.hydrateCandidatePreviews(candidates);
       return orderedCandidates;
@@ -1319,9 +1425,9 @@ export const useLyricStore = defineStore('lyric', {
     ): Promise<CandidateLyricDetail | null> {
       if (!isUsableCandidate(candidate)) return null;
       const key = getLyricCandidateKey(candidate);
-      if (Object.prototype.hasOwnProperty.call(this.candidateDetailMap, key)) {
-        const detail = this.candidateDetailMap[key];
-        const parsed = this.candidatePreviewMap[key];
+      if (candidateDetailStoreMap.has(key)) {
+        const detail = candidateDetailStoreMap.get(key);
+        const parsed = candidatePreviewStoreMap.get(key);
         return detail && parsed ? { detail, parsed } : null;
       }
 
@@ -1333,15 +1439,13 @@ export const useLyricStore = defineStore('lyric', {
           const lyricData = normalizeDetailPayload(
             await getLyric(String(candidate.id), String(candidate.accesskey)),
           );
-          if (!lyricData) {
-            this.candidateDetailMap[key] = null;
-            this.candidatePreviewMap[key] = null;
-            return null;
-          }
+          // 空响应可能是上游瞬时异常，不写入永久缓存：否则一次失败会让该候选
+          // 整个会话内始终命中 null，无法重试。并发去重由 inflightCandidateDetailMap 负责。
+          if (!lyricData) return null;
 
           const parsed = parseLyricDetailPayload(lyricData);
-          this.candidateDetailMap[key] = lyricData;
-          this.candidatePreviewMap[key] = parsed;
+          rememberCandidateCache(key, lyricData, parsed);
+          this.candidateCacheRevision++;
           return { detail: lyricData, parsed };
         } finally {
           inflightCandidateDetailMap.delete(key);
@@ -1351,18 +1455,22 @@ export const useLyricStore = defineStore('lyric', {
       inflightCandidateDetailMap.set(key, request);
       return request;
     },
+    // 读取候选预览缓存:缓存本体非响应式,依赖方需另行跟踪 candidateCacheRevision
+    getCandidatePreview(key: string): ParsedLyricPreview | null {
+      return candidatePreviewStoreMap.get(key) ?? null;
+    },
     async hydrateCandidatePreviews(candidates: LyricSearchCandidate[]) {
       const usableCandidates = candidates.filter(isUsableCandidate);
       if (usableCandidates.length === 0) return;
 
       await Promise.all(
         usableCandidates.map((candidate) =>
+          // 失败结果不写缓存：网络抖动后再次打开候选列表应能重新请求。
+          // 并发重复请求由 resolveCandidateDetail 内的 inflightCandidateDetailMap 合并。
           this.resolveCandidateDetail(candidate).catch((error) => {
             logger.warn('LyricStore', 'Resolve lyric candidate failed', error, {
               key: getLyricCandidateKey(candidate),
             });
-            this.candidateDetailMap[getLyricCandidateKey(candidate)] = null;
-            this.candidatePreviewMap[getLyricCandidateKey(candidate)] = null;
             return null;
           }),
         ),
@@ -1395,7 +1503,11 @@ export const useLyricStore = defineStore('lyric', {
         });
         delete this.embeddedLyricSelectionMap[normalizedHash];
         if (options?.remember) {
-          this.manualLyricMap[normalizedHash] = compactCandidate(candidate);
+          setPersistedLyricMapEntry(
+            this.manualLyricMap,
+            normalizedHash,
+            compactCandidate(candidate),
+          );
         }
         return true;
       } finally {

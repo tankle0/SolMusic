@@ -1,5 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue';
+import { isPageFrozen, onPageFreezeChange } from '@/utils/pageFreeze';
+import { cancelScheduledFrame, scheduleDrawFrame, type FrameHandle } from '@/utils/frameBudget';
 import { OpeningLyricPlayer } from './amll/OpeningLyricPlayer';
 import type { LyricLineMouseEvent } from '@applemusic-like-lyrics/core';
 import '@applemusic-like-lyrics/core/style.css';
@@ -13,11 +15,14 @@ import { isLyricLineFiltered } from '@/utils/lyricFilter';
 import { useLyricSkin } from './composables/useLyricSkin';
 import {
   AMLL_TEXT_COLOR_FALLBACK,
+  AMLL_TEXT_COLOR_FALLBACK_LIGHT,
   HOST_SKIN_KEYS,
   LYRIC_SKIN_AMLL_DEFAULTS,
   resolveLyricSkinColor,
 } from './skins/config';
+import { useLyricPageIsDark } from './composables/useLyricAppearance';
 import { buildAmllLyricLines } from './amll/convertLyrics';
+import { buildAmllHostStyle } from './amll/hostStyle';
 import { afterPaint } from '@/utils/afterPaint';
 import LyricScroller from './LyricScroller.vue';
 
@@ -66,7 +71,8 @@ const FRAME_INTERVAL = 1000 / 60;
 const SET_TIME_INTERVAL = 1000 / 30; // setCurrentTime 节流到 ~30fps
 const OVERSCAN_PX = 200; // 视口上下预渲染距离，默认 300 偏大
 
-let rafId: number | null = null;
+let rafId: FrameHandle | null = null;
+let disposePageFreeze: (() => void) | null = null;
 let lastFrameTime: number | null = null;
 let nextFrameTime: number | null = null;
 let lastSetTimeAt = 0;
@@ -75,11 +81,12 @@ let lastAppliedTimeMs = Number.NaN;
 let openingOverlay: HTMLElement | null = null;
 let openingLayoutPending = true;
 let openingFrames = 0;
+let hostResizeObserver: ResizeObserver | null = null;
 let cancelInitialization: (() => void) | undefined;
 
 const rafLoop = (timestamp: number) => {
   rafId = null;
-  if (document.hidden) {
+  if (document.hidden || isPageFrozen()) {
     lastFrameTime = null;
     nextFrameTime = null;
     return;
@@ -87,7 +94,7 @@ const rafLoop = (timestamp: number) => {
 
   const highRefreshRate = settings.value.highRefreshRate === true;
   if (!highRefreshRate && nextFrameTime !== null && timestamp + 0.001 < nextFrameTime) {
-    rafId = requestAnimationFrame(rafLoop);
+    rafId = scheduleDrawFrame('amll', rafLoop);
     return;
   }
   if (highRefreshRate) {
@@ -139,7 +146,7 @@ const rafLoop = (timestamp: number) => {
   }
   // 暂停后留出有限时间让布局弹簧收敛，随后停止更新。
   if (playerStore.isPlaying || timestamp < settleUntil) {
-    rafId = requestAnimationFrame(rafLoop);
+    rafId = scheduleDrawFrame('amll', rafLoop);
   } else {
     lastFrameTime = null;
     nextFrameTime = null;
@@ -147,17 +154,17 @@ const rafLoop = (timestamp: number) => {
 };
 
 const requestFrame = () => {
-  if (!playerRef.value || document.hidden) return;
+  if (!playerRef.value || document.hidden || isPageFrozen()) return;
   settleUntil = performance.now() + 1000;
   if (rafId !== null) return;
   lastFrameTime = null;
   nextFrameTime = null;
-  rafId = requestAnimationFrame(rafLoop);
+  rafId = scheduleDrawFrame('amll', rafLoop);
 };
 
 const handleVisibilityChange = () => {
   if (document.hidden) {
-    if (rafId !== null) cancelAnimationFrame(rafId);
+    cancelScheduledFrame(rafId);
     rafId = null;
     lastFrameTime = null;
     nextFrameTime = null;
@@ -167,6 +174,29 @@ const handleVisibilityChange = () => {
     requestFrame();
   }
 };
+
+// 壁纸窗口冻结（桌面被盖住 / 暂停且不显示壁纸）时同样停表，理由同 visibilitychange：
+// 没有画面可看时不必再算动画。解冻后按播放状态恢复。
+const handlePageFreezeChange = (frozen: boolean) => {
+  if (frozen) {
+    cancelScheduledFrame(rafId);
+    rafId = null;
+    lastFrameTime = null;
+    nextFrameTime = null;
+    playerRef.value?.pause();
+  } else {
+    if (playerStore.isPlaying) playerRef.value?.resume();
+    requestFrame();
+  }
+};
+
+// 窗口尺寸是歌词字号（vw/vh）与窄视口阈值的输入；
+// 容器被 max-width 限制时宿主尺寸可能不变，仍需跟随窗口推帧刷新布局。
+const handleWindowResize = () => requestFrame();
+
+// 引擎把滚轮 / 触摸滚动的偏移只写进弹簧目标，DOM 位移要等 update() 逐帧提交；
+// 暂停态没有常驻 rAF，交互时必须唤醒推帧循环，否则滚动完全不生效。
+const handleHostScrollIntent = () => requestFrame();
 
 const handleLineClick = (event: Event) => {
   const lineEvent = event as LyricLineMouseEvent;
@@ -225,7 +255,19 @@ const initializePlayer = () => {
   else player.pause();
   playerRef.value = player;
   document.addEventListener('visibilitychange', handleVisibilityChange);
+  disposePageFreeze = onPageFreezeChange(handlePageFreezeChange);
   lastFrameTime = performance.now();
+  // 暂停时没有常驻 rAF，而引擎内部的 ResizeObserver 只会把新布局写入弹簧目标，
+  // 不推帧就不会应用到 DOM，导致暂停状态调整窗口后歌词间距 / 缩放停留在旧值。
+  // 这里监听宿主尺寸变化唤醒一帧收敛窗口，弹簧到位后循环自行停止。
+  hostResizeObserver = new ResizeObserver(() => requestFrame());
+  hostResizeObserver.observe(host);
+  window.addEventListener('resize', handleWindowResize);
+  // core 会在引擎元素上自行处理滚轮 / 触摸滚动，但只更新弹簧目标；
+  // 暂停态循环自停后靠这些事件在宿主上重新排帧，把偏移提交到 DOM。
+  host.addEventListener('wheel', handleHostScrollIntent, { passive: true });
+  host.addEventListener('touchmove', handleHostScrollIntent, { passive: true });
+  host.addEventListener('touchend', handleHostScrollIntent, { passive: true });
   requestFrame();
 };
 
@@ -243,7 +285,12 @@ onMounted(() => {
 onUnmounted(() => {
   cancelInitialization?.();
   document.removeEventListener('visibilitychange', handleVisibilityChange);
-  if (rafId !== null) cancelAnimationFrame(rafId);
+  disposePageFreeze?.();
+  disposePageFreeze = null;
+  cancelScheduledFrame(rafId);
+  window.removeEventListener('resize', handleWindowResize);
+  hostResizeObserver?.disconnect();
+  hostResizeObserver = null;
   rafId = null;
   const player = playerRef.value;
   if (player) {
@@ -253,7 +300,12 @@ onUnmounted(() => {
   playerRef.value = null;
   openingOverlay = null;
   const host = playerAreaRef.value;
-  if (host) host.replaceChildren();
+  if (host) {
+    host.removeEventListener('wheel', handleHostScrollIntent);
+    host.removeEventListener('touchmove', handleHostScrollIntent);
+    host.removeEventListener('touchend', handleHostScrollIntent);
+    host.replaceChildren();
+  }
 });
 
 // 歌词行变化时重建（引用不同才会触发）
@@ -316,13 +368,40 @@ watch(
   },
 );
 
-const resolvedTextColor = computed(() =>
-  resolveLyricSkinColor(settings.value.textColor, AMLL_TEXT_COLOR_FALLBACK),
+const props = defineProps<{
+  /** 动态壁纸配色自带的歌词颜色；空值表示跟随皮肤设置。 */
+  colorOverride?: string;
+}>();
+
+const lyricIsDark = useLyricPageIsDark();
+// 壁纸配色命中时用它当歌词文字色，否则沿用皮肤设置。
+const textColorOverride = computed(() => props.colorOverride?.trim() ?? '');
+const resolvedTextColor = computed(
+  () =>
+    textColorOverride.value ||
+    resolveLyricSkinColor(
+      settings.value.textColor,
+      lyricIsDark.value ? AMLL_TEXT_COLOR_FALLBACK : AMLL_TEXT_COLOR_FALLBACK_LIGHT,
+    ),
 );
-// 歌词颜色作用于 AMLL 内部 CSS 变量（--amll-lp-color），直接挂在宿主容器上继承
-const playerAreaStyle = computed(() =>
-  settings.value.textColor ? { '--amll-lp-color': resolvedTextColor.value } : undefined,
+// 歌词字体继承与颜色 CSS 变量的组装规则见 amll/hostStyle.ts。
+// 深色档皮肤没配文字色时不下发变量（保持 core 白字默认）；但壁纸配色带了歌词色时
+// 即使皮肤没配也要下发，否则深色档会落到 core 默认白，换哪套配色字都是白的。
+// 浅色档必须显式下发深色文字，并下发深色 hover 高亮（core 默认白色 6% hover 在浅底不可见）。
+const hostTextColor = computed(
+  () =>
+    textColorOverride.value ||
+    settings.value.textColor ||
+    (lyricIsDark.value ? '' : AMLL_TEXT_COLOR_FALLBACK_LIGHT),
 );
+const playerAreaStyle = computed(() => ({
+  ...buildAmllHostStyle(
+    settingStore.buildLyricFontFamily(),
+    hostTextColor.value,
+    resolvedTextColor.value,
+  ),
+  ...(lyricIsDark.value ? {} : { '--amll-lp-hover-bg-color': 'rgba(0, 0, 0, 0.06)' }),
+}));
 </script>
 
 <template>
@@ -434,6 +513,9 @@ const playerAreaStyle = computed(() =>
 .amll-engine-host {
   width: 100%;
   height: 100%;
+  /* core 歌词用 mix-blend-mode: plus-lighter，锁定混合作用域在引擎内部，
+   * 避免宿主堆叠上下文变化时浅色档歌词被整体加亮而消失 */
+  isolation: isolate;
 }
 
 @media (max-width: 768px) {

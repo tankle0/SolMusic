@@ -19,6 +19,7 @@ import {
   toRecord,
 } from './shared';
 import type { UnknownRecord } from './shared';
+import { hasEmphasisMark, stripTags } from '../highlight';
 
 const cleanupAudioExtension = (value: string): string => {
   const extensions = ['.mp3', '.flac', '.wav', '.aac', '.m4a', '.ape'];
@@ -641,6 +642,23 @@ export const mapRankSong = (json: unknown): Song => {
   };
 };
 
+// 单曲搜索带 tag=em 时，命中的标题/歌手/专辑/副标题会被 <em> 包裹：
+// 标题与歌手按产品要求只展示纯文本，专辑、副标题（Auxiliary）与歌名后缀（Suffix）的命中标记
+// 存入 highlights，前者供搜索列表的专辑列高亮，后者供副标题色块与歌名后缀高亮；
+// highlights 属于查询上下文，不随歌曲持久化。
+const buildSearchHighlights = (
+  albumMarkup: string,
+  auxiliaryMarkup: string,
+  suffixMarkup: string,
+): Song['highlights'] => {
+  const highlights: NonNullable<Song['highlights']> = {};
+  // 与专辑纯文本保持同一口径（下划线归一化、空白折叠），标签本身不含空白与下划线
+  if (hasEmphasisMark(albumMarkup)) highlights.album = normalizeText(albumMarkup);
+  if (hasEmphasisMark(auxiliaryMarkup)) highlights.auxiliary = auxiliaryMarkup;
+  if (hasEmphasisMark(suffixMarkup)) highlights.suffix = suffixMarkup;
+  return Object.keys(highlights).length > 0 ? highlights : undefined;
+};
+
 export const mapSearchSong = (json: unknown): Song => {
   const record = toRecord(json);
   const hq = getRecord(record, 'HQ') ?? EMPTY_RECORD;
@@ -662,15 +680,17 @@ export const mapSearchSong = (json: unknown): Song => {
         ),
         '',
       ),
-      name: readString(
-        pickValue(
-          (item as UnknownRecord).name,
-          (item as UnknownRecord).AuthorName,
-          (item as UnknownRecord).author_name,
-          (item as UnknownRecord).singername,
+      name: stripTags(
+        readString(
+          pickValue(
+            (item as UnknownRecord).name,
+            (item as UnknownRecord).AuthorName,
+            (item as UnknownRecord).author_name,
+            (item as UnknownRecord).singername,
+            '',
+          ),
           '',
         ),
-        '',
       ),
     }))
     .filter((item) => item.name.length > 0);
@@ -680,30 +700,55 @@ export const mapSearchSong = (json: unknown): Song => {
   if (sq.Hash) relateGoods.push({ hash: readString(sq.Hash, ''), quality: 'flac' });
   if (hiRes.Hash) relateGoods.push({ hash: readString(hiRes.Hash, ''), quality: 'high' });
 
-  const albumName = normalizeText(readString(pickValue(record.AlbumName, '')));
+  const albumMarkup = readString(pickValue(record.AlbumName, '')).replace(/\s+/g, ' ').trim();
+  const albumName = normalizeText(stripTags(albumMarkup));
   const cover = formatPic(readString(pickValue(record.Image, ''), ''));
+  // 副标题（译名/曲目说明等任意形态）以纯文本入库；命中标记单独放 highlights.auxiliary 供搜索界面高亮。
+  const auxiliaryMarkup = readString(pickValue(record.Auxiliary, '')).replace(/\s+/g, ' ').trim();
+  const auxiliary = stripTags(auxiliaryMarkup);
+
+  const rawTitle = stripTags(readString(pickValue(record.SongName, record.FileName, '未知歌曲')));
+  const displayTitle = processSongTitle(rawTitle);
+  // 服务端把歌名拆成主名（OriSongName）与后缀（Suffix，通常自带括号的版本信息）。
+  // 与 Next 一致：有主名时优先主名；后缀若已包含在展示标题末尾则视为重复，不再单独展示。
+  const titleMarkup = readString(pickValue(record.OriSongName, '')).replace(/\s+/g, ' ').trim();
+  const searchTitle = stripTags(titleMarkup);
+  const suffixMarkup = readString(pickValue(record.Suffix, '')).replace(/\s+/g, ' ').trim();
+  let searchSuffix = stripTags(suffixMarkup);
+  if (searchSuffix && (searchTitle || displayTitle).endsWith(searchSuffix)) searchSuffix = '';
 
   return {
     id: readString(
       pickValue(record.MixSongID, record.Auditoid, record.Audioid, record.FileHash, ''),
     ),
-    title: readString(pickValue(record.SongName, record.FileName, '未知歌曲')),
-    name: processSongTitle(readString(pickValue(record.SongName, record.FileName, '未知歌曲'))),
+    title: rawTitle,
+    name: displayTitle,
     artist: normalizeText(
       artists.length > 0
         ? artists.map((item) => item.name).join(', ')
-        : readString(pickValue(record.SingerName, '未知歌手')),
+        : stripTags(readString(pickValue(record.SingerName, '未知歌手'))),
     ),
     artists,
     singers: artists,
     album: albumName,
     albumName,
+    auxiliary: auxiliary || undefined,
+    searchTitle: searchTitle || undefined,
+    searchSuffix: searchSuffix || undefined,
+    highlights: buildSearchHighlights(
+      albumMarkup,
+      auxiliaryMarkup,
+      searchSuffix ? suffixMarkup : '',
+    ),
     albumId: readString(pickValue(record.AlbumID, record.AlbumId, record.albumid, '')),
     duration: parseIntSafe(pickValue(record.Duration, 0)),
     coverUrl: normalizeCoverUrl(cover, 400),
     cover,
     audioUrl: '',
     hash: readString(pickValue(record.FileHash, '')),
+    // 搜索结果没有独立的 album_audio_id 字段，MixSongID 即曲库的 album_audio_id。
+    // 保留下来，资源被上游移除后播放端才能用 tracker 重新映射到现存文件。
+    albumAudioId: readPositiveId(record.MixSongID, record.album_audio_id) || undefined,
     mvHash: readString(pickValue(record.video_hash, record.mvhash, record.MVHash, ''), ''),
     mixSongId: parseIntSafe(pickValue(record.MixSongID, 0)),
     fileId: parseOptionalInt(
@@ -828,13 +873,19 @@ export const mapCloudSong = (json: unknown): Song => {
   const ext = readString(pickValue(record.ext, record.extendname, audioInfo.ext, ''), '');
 
   return {
+    // 云盘歌曲的 id 必须和其余 mapper、resolveSongId 同口径（mixSongId 优先，hash 只兜底）。
+    // 续播进度、历史裁剪、收藏这些「按歌认人」的地方都只认这个 id：一处用 hash、一处用
+    // mixSongId，同一朵云上的同一首歌在两份数据里就是两个 id——历史里查不到它的续播，
+    // 一进历史就被当垃圾清掉。hash 仍然完整保留在 hash / cloudAudioSource 上，播放解析
+    // 与云盘文件操作走的是那两个字段，不依赖 id。
     id: readString(
       pickValue(
+        record.mixsongid,
+        record.album_audio_id,
+        record.audio_id,
+        audioInfo.audio_id,
         record.hash,
         audioInfo.hash,
-        record.audio_id,
-        record.mixsongid,
-        audioInfo.audio_id,
         '',
       ),
     ),

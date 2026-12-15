@@ -8,16 +8,25 @@ import { useThemeStore } from '@/stores/theme';
 import { useDesktopLyricStore } from '@/desktopLyric/store';
 import { executeShortcutCommand } from '@/utils/shortcuts';
 import { setWithLimit } from '@/utils/lruMap';
+import { resolveFavoriteSongKey } from '@/stores/playlist/helpers';
+import {
+  favoriteExtensionsRevision,
+  isPluginCustomSong,
+  pluginFavoriteStateForSong,
+  togglePluginFavoriteForSong,
+} from '@/plugins/favorites';
 import { getPlaybackQueuePresentation } from '@/utils/playbackQueuePresentation';
 import type { Song } from '@/models/song';
-import { resolveFavoriteSongKey } from '@/stores/playlist/helpers';
 import type {
   MiniPlayerCommand,
   MiniPlayerLyricPayload,
   MiniPlayerPlaybackPayload,
   MiniPlayerQueuePayload,
 } from '../../shared/miniPlayer';
-import { normalizeLyricLinePayload as normalizeSharedLyricLinePayload } from '../../shared/lyrics';
+import {
+  getLyricLinesIdentity,
+  normalizeLyricLinePayload as normalizeSharedLyricLinePayload,
+} from '../../shared/lyrics';
 import { resolveCoverLyricColor } from '../../shared/lyricColor';
 import { normalizeMiniLyricStyle } from '../../shared/miniPlayer';
 
@@ -83,6 +92,8 @@ const isCurrentTrackFromFavoritesQueue = (track: Song) => {
 const resolveFavoriteState = (track: Song): boolean => {
   const playerStore = usePlayerStore();
   const playlistStore = usePlaylistStore();
+  // 插件自定义曲目由插件提供方维护收藏，不进入宿主酷狗收藏缓存/覆盖逻辑。
+  if (isPluginCustomSong(track)) return pluginFavoriteStateForSong(track).favorite;
   const cacheKey = resolveFavoriteCacheKey(track, playerStore.currentTrackId);
   const override = favoriteStateOverrides.get(cacheKey);
   if (override !== undefined) return override;
@@ -128,6 +139,8 @@ const buildPlaybackPayload = (): MiniPlayerPlaybackPayload | null => {
   const isPlaying = Boolean(playerStore.isPlaying);
   const isProgressBusy = Boolean(playerStore.playbackProgressIsBusy);
   const progressBusyReason = playerStore.playbackProgressBusyReason;
+  const isLiveStream = Boolean(playerStore.isLiveStream);
+  const displayState = playerStore.playbackDisplayState;
   const updatedAt = Number(playerStore.currentTimeUpdatedAt || Date.now());
   const seekTimestamp = Number(playerStore.seekTimestamp || 0);
 
@@ -144,6 +157,8 @@ const buildPlaybackPayload = (): MiniPlayerPlaybackPayload | null => {
     isPlaying,
     isProgressBusy,
     progressBusyReason,
+    isLiveStream,
+    displayState,
     isFavorite: resolveFavoriteState(track),
     lyricsLabel: lyricStore.currentDisplayLabel,
     volume: Number(playerStore.volume || 0),
@@ -215,19 +230,28 @@ const queuePayloadKey = (payload: MiniPlayerQueuePayload | null | undefined): st
   ].join('|');
 };
 
-const lyricLinesPayloadKey = (payload: MiniPlayerLyricPayload): string =>
-  JSON.stringify({
-    trackId: payload.trackId,
-    lines: payload.lines,
-    wantTranslation: payload.wantTranslation,
-    wantRomanization: payload.wantRomanization,
-    showRomanizationAsRuby: payload.showRomanizationAsRuby,
-    textConversionMode: payload.textConversionMode,
-    hasTranslation: payload.hasTranslation,
-    hasRomanization: payload.hasRomanization,
-    isLoading: payload.isLoading,
-    tips: payload.tips,
-  });
+// 轻量签名替代全量 JSON.stringify：行数组以引用身份去重（O(1)），
+// 避免每次同步对全部歌词行做全量序列化。lines 本身是 normalize 后的新数组
+// 无稳定引用，因此需基于上游 displayLines 构造
+const lyricLinesPayloadKey = (
+  payload: MiniPlayerLyricPayload,
+  sourceLines: readonly unknown[],
+  displayRevision: number,
+): string =>
+  [
+    payload.trackId ?? '',
+    getLyricLinesIdentity(sourceLines),
+    sourceLines.length,
+    displayRevision,
+    payload.wantTranslation,
+    payload.wantRomanization,
+    payload.showRomanizationAsRuby,
+    payload.textConversionMode,
+    payload.hasTranslation,
+    payload.hasRomanization,
+    payload.isLoading,
+    payload.tips,
+  ].join('\u001f');
 
 const executeMiniPlayerCommand = (command: MiniPlayerCommand) => {
   if (typeof command === 'string') {
@@ -236,6 +260,11 @@ const executeMiniPlayerCommand = (command: MiniPlayerCommand) => {
       const playerStore = usePlayerStore();
       const track = resolveCurrentTrack();
       if (!track) return;
+      if (isPluginCustomSong(track)) {
+        // 插件曲目由注册表异步读写；Mini 状态经快照在注册表变更后回同步。
+        togglePluginFavoriteForSong(track, true);
+        return;
+      }
       const cacheKey = resolveFavoriteCacheKey(track, playerStore.currentTrackId);
       const wasFavorite = resolveFavoriteState(track);
       favoriteStateOverrides.set(cacheKey, !wasFavorite);
@@ -393,7 +422,7 @@ export const initMiniPlayerSync = async () => {
 
   const syncLyricLinesSnapshot = () => {
     const lyric = buildLyricPayload();
-    const nextLinesKey = lyricLinesPayloadKey(lyric);
+    const nextLinesKey = lyricLinesPayloadKey(lyric, displayLines.value, displayRevision.value);
     const nextStateKey = JSON.stringify({
       currentIndex: lyric.currentIndex,
       timeOffset: lyric.timeOffset,
@@ -488,8 +517,12 @@ export const initMiniPlayerSync = async () => {
         seekTimestamp,
         playbackProgressBusyReason,
         playbackProgressIsBusy,
+        // 直播标识与展示态供 Mini 的 LIVE 徽标判定；用 getter 保持响应性
+        () => playerStore.isLiveStream,
+        () => playerStore.playbackDisplayState,
         favorites,
         favoritesLoaded,
+        favoriteExtensionsRevision,
         // 启动恢复后快照可能为空，需在队列歌曲加载完成时按 id 重新解析当前曲
         () => resolveCurrentPlaybackQueue()?.songs?.length ?? 0,
       ],

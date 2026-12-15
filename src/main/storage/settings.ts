@@ -1,8 +1,14 @@
 import { MAIN_WINDOW_DEFAULT_SIZE } from '../windowSizing';
 import { DEFAULT_WINDOW_BACKGROUND, type WindowBackground } from '../../shared/windowBackground';
+import { DEFAULT_DEVTOOLS_DEBUG_PORT, normalizeDevToolsDebugPort } from '../../shared/devTools';
 import { normalizeClosePreferences, type ClosePreferences, type ThemeMode } from '../../shared/app';
 import type { DesktopLyricSettings } from '../../shared/desktopLyric';
 import { DEFAULT_DESKTOP_LYRIC_SETTINGS } from '../../shared/desktopLyric';
+import {
+  DEFAULT_WALLPAPER_SETTINGS,
+  normalizeWallpaperSettings,
+  type WallpaperSettings,
+} from '../../shared/wallpaper';
 import type { LogSettings } from '../../shared/logging';
 import { DEFAULT_LOG_SETTINGS } from '../../shared/logging';
 import { getKvStorage } from './kv';
@@ -40,10 +46,13 @@ export type MainAppSettings = ClosePreferences & {
   highDpiEnabled: boolean;
   dpiScale: number;
   devToolsEnabled: boolean;
+  devToolsDebugPort: number;
   taskbarCoverPreview: boolean;
   taskbarProgress: boolean;
   taskbarPlayerEnabled: boolean;
   taskbarLyric: TaskbarLyricSettings;
+  wallpaperEnabled: boolean;
+  wallpaper: WallpaperSettings;
   windowState: MainWindowState;
   miniPlayerWindowState: MiniPlayerWindowState;
 };
@@ -53,6 +62,11 @@ export type DesktopLyricWindowState = {
   height: number;
   x?: number;
   y?: number;
+  /** 窗口所在显示器的标识，按它把位置映射回同一块屏。 */
+  displayId?: string;
+  /** 位置在该显示器工作区内的归一化比例（0~1）：换缩放、换分辨率后仍指向同一个角落。 */
+  ratioX?: number;
+  ratioY?: number;
 };
 
 export type DesktopLyricPersistedSettings = DesktopLyricSettings & {
@@ -74,10 +88,13 @@ export const DEFAULT_MAIN_APP_SETTINGS: MainAppSettings = {
   highDpiEnabled: false,
   dpiScale: 1,
   devToolsEnabled: false,
+  devToolsDebugPort: DEFAULT_DEVTOOLS_DEBUG_PORT,
   taskbarCoverPreview: false,
   taskbarProgress: true,
   taskbarPlayerEnabled: false,
   taskbarLyric: { ...DEFAULT_TASKBAR_LYRIC_SETTINGS },
+  wallpaperEnabled: false,
+  wallpaper: { ...DEFAULT_WALLPAPER_SETTINGS },
   windowState: {
     ...MAIN_WINDOW_DEFAULT_SIZE,
     isMaximized: false,
@@ -114,6 +131,7 @@ export const getMainAppSettings = (): MainAppSettings => {
     ...merged,
     ...normalizeClosePreferences(merged),
     taskbarLyric: normalizeTaskbarLyricSettings(saved?.taskbarLyric),
+    wallpaper: normalizeWallpaperSettings(saved?.wallpaper),
     windowState: {
       ...DEFAULT_MAIN_APP_SETTINGS.windowState,
       ...(saved?.windowState ?? {}),
@@ -159,6 +177,9 @@ export const getHighDpiSettings = () => {
 };
 
 export const getDevToolsEnabledSetting = () => Boolean(getMainAppSettings().devToolsEnabled);
+
+export const getDevToolsDebugPortSetting = () =>
+  normalizeDevToolsDebugPort(getMainAppSettings().devToolsDebugPort);
 
 export const getPersistedLogSettings = (): LogSettings =>
   getKvStorage().get<LogSettings>(LOG_SETTINGS_KEY) ?? DEFAULT_LOG_SETTINGS;

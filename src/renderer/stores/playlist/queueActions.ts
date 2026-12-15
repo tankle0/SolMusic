@@ -1,5 +1,4 @@
 import type { Song } from '@/models/song';
-import { isSameSong } from '@/utils/song';
 import { reconcileQueuedNextForQueueReplacement } from '../../../shared/playbackQueueDecision';
 import {
   DEFAULT_PLAYBACK_QUEUE_ID,
@@ -10,9 +9,12 @@ import {
   PERSONAL_FM_QUEUE_ID,
 } from './constants';
 import {
+  addSongToMatchKeySet,
   buildPlaybackQueueState,
+  buildSongMatchKeySet,
   bumpPlaybackQueueRevision,
   normalizePlaybackQueueRuntime,
+  songMatchesKeySet,
   toRawSongList,
 } from './helpers';
 import type { PlaybackQueueState, SetPlaybackQueueOptions } from './types';
@@ -39,6 +41,7 @@ type QueueStoreShape = {
   persistQueueReorderToStorage: (queue: PlaybackQueueState) => void;
   persistQueueToStorage: (queue: PlaybackQueueState) => void;
   persistQueueCurrentTrackToStorage: (queueId: string, trackId: string | null) => void;
+  recordPlaybackQueueUsage: (queueId?: string | number | null) => PlaybackQueueState | null;
   setPlaybackQueueWithOptions: (
     songs: Song[],
     filteredInvalidCount?: number,
@@ -203,6 +206,7 @@ export const queueActions = {
       type: options.type,
       dynamic: options.dynamic,
       meta: options.meta,
+      resumeScope: options.resumeScope,
     });
     this.playbackQueues.unshift(normalizePlaybackQueueRuntime(created));
     this.trimPlaybackQueues();
@@ -215,6 +219,7 @@ export const queueActions = {
     this.activeQueueId = matched.id;
     matched.updatedAt = Date.now();
     this.markLastNonFmQueue(matched.id);
+    this.recordPlaybackQueueUsage(matched.id);
     if (previousActiveQueueId === PERSONAL_FM_QUEUE_ID && matched.id !== PERSONAL_FM_QUEUE_ID) {
       this.removePersonalFmQueue();
       return;
@@ -299,6 +304,8 @@ export const queueActions = {
     targetQueue.type = options.type ?? targetQueue.type;
     targetQueue.dynamic = options.dynamic ?? targetQueue.dynamic;
     targetQueue.meta = options.meta ? { ...targetQueue.meta, ...options.meta } : targetQueue.meta;
+    // 归属跟着队列走：这次没带归属（其它入口）时不能把队列上原有的归属抹掉。
+    if (options.resumeScope !== undefined) targetQueue.resumeScope = options.resumeScope ?? null;
     if (
       targetQueue.currentTrackId &&
       !targetQueue.songs.some((song) => String(song.id) === String(targetQueue.currentTrackId))
@@ -310,6 +317,9 @@ export const queueActions = {
     if (shouldActivate) {
       this.activeQueueId = targetQueue.id;
       this.markLastNonFmQueue(targetQueue.id);
+      // 打开/切换队列即算一次使用：按当前账号记录，供“最近常听”过滤与排序。
+      // 恢复快照（applyPlaybackSnapshot）不走这里，旧队列不会被推断归属给当前账号。
+      this.recordPlaybackQueueUsage(targetQueue.id);
     }
     if (
       shouldActivate &&
@@ -366,9 +376,15 @@ export const queueActions = {
         !isTransientPlaybackQueue(previousActiveQueueId) ||
         isTransientPlaybackQueue(targetQueue.id));
     if (targetQueue.songs.length === 0 && (targetQueue.songCount ?? 0) > 0) {
-      const incoming = songs.filter(
-        (song, index, list) => list.findIndex((item) => isSameSong(item, song)) === index,
-      );
+      // incoming 自身去重：与下方入队分支一致，采用命名空间隔离的键集语义
+      // （曲库歌曲保留 isSameSong + id 兜底），避免 O(m²) 的 findIndex 双重扫描。
+      const incoming: Song[] = [];
+      const seenKeys = buildSongMatchKeySet([], true);
+      for (const song of songs) {
+        if (songMatchesKeySet(song, seenKeys)) continue;
+        addSongToMatchKeySet(song, seenKeys, true);
+        incoming.push(song);
+      }
       if (incoming.length === 0) return 0;
       targetQueue.songCount = Math.max(0, targetQueue.songCount ?? 0) + incoming.length;
       bumpPlaybackQueueRevision(targetQueue);
@@ -400,10 +416,15 @@ export const queueActions = {
     const nextList = targetQueue.songs.slice();
     const addedSongs: Song[] = [];
     let addedCount = 0;
+    // 键集对曲库歌曲保留 isSameSong + id 兜底语义；插件自定义曲目按命名空间
+    // 隔离，不同插件的同 id/hash 不会互相顶掉。新入队歌曲的键同步加入，
+    // 保持原实现对 incoming 内部重复项同样去重的行为。
+    const existingKeys = buildSongMatchKeySet(nextList, true);
     songs.forEach((song) => {
-      if (nextList.some((item) => isSameSong(item, song) || String(item.id) === String(song.id))) {
+      if (songMatchesKeySet(song, existingKeys)) {
         return;
       }
+      addSongToMatchKeySet(song, existingKeys, true);
       nextList.push(song);
       addedSongs.push(song);
       addedCount += 1;
@@ -535,12 +556,26 @@ export const queueActions = {
     this.syncLegacyPlaybackState();
     this.persistQueueMetaToStorage(targetQueue);
   },
-  removeFromQueue(this: QueueStoreShape, songId: string | number, queueId?: string | number) {
+  removeFromQueue(
+    this: QueueStoreShape,
+    songId: string | number,
+    queueId?: string | number,
+    pluginSource?: string,
+  ) {
     const id = String(songId ?? '');
+    // 插件自定义曲目的 id 在入队时已改写为宿主全局唯一 id，id 本身即可精确定位；
+    // pluginSource 参数保留用于兼容调用方，额外接受插件原始 sourceId（<插件ID>/ 前缀可省略）。
+    const namespace = typeof pluginSource === 'string' ? pluginSource.trim() : '';
+    const isTarget = (song: Song) => {
+      if (String(song.id) !== id) return false;
+      if (!namespace) return true;
+      const songNamespace = String(song.pluginSource ?? '').trim();
+      return songNamespace === namespace || songNamespace.endsWith(`/${namespace}`);
+    };
     const targetQueue = this.ensurePlaybackQueue(queueId != null ? String(queueId) : undefined);
     const previousSongCount = targetQueue.songs.length;
     const previousQueuedCount = targetQueue.queuedNextTrackIds.length;
-    targetQueue.songs = toRawSongList(targetQueue.songs.filter((song) => String(song.id) !== id));
+    targetQueue.songs = toRawSongList(targetQueue.songs.filter((song) => !isTarget(song)));
     targetQueue.songCount = targetQueue.songs.length;
     targetQueue.queuedNextTrackIds = targetQueue.queuedNextTrackIds.filter((item) => item !== id);
     if (targetQueue.currentTrackId === id) {

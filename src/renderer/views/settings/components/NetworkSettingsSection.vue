@@ -8,8 +8,13 @@ import Input from '@/components/ui/Input.vue';
 import InputNumber from '@/components/ui/InputNumber.vue';
 import Select from '@/components/ui/Select.vue';
 import {
+  DEFAULT_NETWORK_SETTINGS,
+  NETWORK_DOH_PROVIDERS,
+  normalizeDohUrl,
   normalizeProxyPacScript,
   normalizeProxyRules,
+  normalizeUserAgent,
+  type NetworkDohProvider,
   type NetworkProxyMode,
 } from '../../../../shared/network';
 import SettingsSectionShell from './SettingsSectionShell.vue';
@@ -24,12 +29,27 @@ const proxyModeOptions = [
   { label: 'PAC 脚本', value: 'pac_script' },
   { label: '手动代理', value: 'fixed_servers' },
 ];
+const dohProviderOptions = [
+  { label: '关闭（使用系统 DNS）', value: 'off' },
+  { label: '跟随系统（自动尝试 DoH）', value: 'system' },
+  ...Object.entries(NETWORK_DOH_PROVIDERS).map(([value, provider]) => ({
+    label:
+      value === DEFAULT_NETWORK_SETTINGS.dohProvider ? `${provider.label}（默认）` : provider.label,
+    value,
+  })),
+  { label: '自定义 DoH', value: 'custom' },
+];
 const proxyModeDraft = ref<NetworkProxyMode>(settingStore.proxyMode);
 const proxyPacScriptDraft = ref(settingStore.proxyPacScript);
 const proxyRulesDraft = ref(settingStore.proxyRules);
 const proxyUsernameDraft = ref(settingStore.proxyUsername);
 const proxyPasswordDraft = ref('');
 const proxyBypassRulesDraft = ref(settingStore.proxyBypassRules);
+const dohProviderDraft = ref<NetworkDohProvider>(settingStore.dohProvider);
+const dohCustomUrlDraft = ref(settingStore.dohCustomUrl);
+const userAgentDraft = ref(settingStore.userAgent);
+const kugouUserAgentDraft = ref(settingStore.kugouUserAgent);
+const playerUserAgentDraft = ref(settingStore.playerUserAgent);
 const kugouApiTimeoutDraft = ref(settingStore.kugouApiTimeoutSecs);
 const playerNetworkTimeoutDraft = ref(settingStore.playerNetworkTimeoutSecs);
 const hasSavedProxyPassword = ref(false);
@@ -51,6 +71,13 @@ const updateProxyModeDraft = (value: string | number | Array<string | number>) =
     : 'direct';
 };
 
+const updateDohProviderDraft = (value: string | number | Array<string | number>) => {
+  const next = String(Array.isArray(value) ? value[0] : value);
+  dohProviderDraft.value = dohProviderOptions.some((item) => item.value === next)
+    ? (next as NetworkDohProvider)
+    : 'system';
+};
+
 const updateKugouApiTimeout = (value: string | number) => {
   kugouApiTimeoutDraft.value = clampNumber(value, 0, 0, 300);
 };
@@ -63,12 +90,32 @@ const applyProxySettings = async () => {
   if (!window.electron?.network || applyingProxy.value) return;
   const proxyPacScript = normalizeProxyPacScript(proxyPacScriptDraft.value);
   const proxyRules = normalizeProxyRules(proxyRulesDraft.value);
+  const userAgent = normalizeUserAgent(userAgentDraft.value);
+  const kugouUserAgent = normalizeUserAgent(kugouUserAgentDraft.value);
+  const playerUserAgent = normalizeUserAgent(playerUserAgentDraft.value);
+  const dohCustomUrl = normalizeDohUrl(dohCustomUrlDraft.value);
   if (proxyModeDraft.value === 'pac_script' && !proxyPacScript) {
     toastStore.warning('请输入有效的 HTTP、HTTPS 或本地文件 PAC 地址');
     return;
   }
   if (proxyModeDraft.value === 'fixed_servers' && !proxyRules) {
     toastStore.warning('请输入有效的 Electron 代理规则');
+    return;
+  }
+  if (dohProviderDraft.value === 'custom' && !dohCustomUrl) {
+    toastStore.warning('请输入有效的 HTTPS DoH 地址（RFC 8484），不支持明文 DNS');
+    return;
+  }
+  if (userAgentDraft.value.trim() && !userAgent) {
+    toastStore.warning('全局 User-Agent 只能包含 ASCII 可见字符，且不超过 1024 个字符');
+    return;
+  }
+  if (kugouUserAgentDraft.value.trim() && !kugouUserAgent) {
+    toastStore.warning('酷狗 API User-Agent 只能包含 ASCII 可见字符，且不超过 1024 个字符');
+    return;
+  }
+  if (playerUserAgentDraft.value.trim() && !playerUserAgent) {
+    toastStore.warning('播放器 User-Agent 只能包含 ASCII 可见字符，且不超过 1024 个字符');
     return;
   }
 
@@ -83,6 +130,11 @@ const applyProxySettings = async () => {
         proxyRules,
         proxyUsername: proxyUsernameDraft.value.trim(),
         proxyBypassRules: proxyBypassRulesDraft.value,
+        dohProvider: dohProviderDraft.value,
+        dohCustomUrl,
+        userAgent,
+        kugouUserAgent,
+        playerUserAgent,
         kugouApiTimeoutSecs: kugouApiTimeoutDraft.value,
         playerNetworkTimeoutSecs: playerNetworkTimeoutDraft.value,
       },
@@ -95,6 +147,11 @@ const applyProxySettings = async () => {
     proxyRulesDraft.value = result.settings.proxyRules;
     proxyUsernameDraft.value = result.settings.proxyUsername;
     proxyBypassRulesDraft.value = result.settings.proxyBypassRules;
+    dohProviderDraft.value = result.settings.dohProvider;
+    dohCustomUrlDraft.value = result.settings.dohCustomUrl;
+    userAgentDraft.value = result.settings.userAgent;
+    kugouUserAgentDraft.value = result.settings.kugouUserAgent;
+    playerUserAgentDraft.value = result.settings.playerUserAgent;
     kugouApiTimeoutDraft.value = result.settings.kugouApiTimeoutSecs;
     playerNetworkTimeoutDraft.value = result.settings.playerNetworkTimeoutSecs;
     proxyPasswordDraft.value = '';
@@ -128,6 +185,11 @@ onMounted(async () => {
     proxyRulesDraft.value = result.settings.proxyRules;
     proxyUsernameDraft.value = result.settings.proxyUsername;
     proxyBypassRulesDraft.value = result.settings.proxyBypassRules;
+    dohProviderDraft.value = result.settings.dohProvider;
+    dohCustomUrlDraft.value = result.settings.dohCustomUrl;
+    userAgentDraft.value = result.settings.userAgent;
+    kugouUserAgentDraft.value = result.settings.kugouUserAgent;
+    playerUserAgentDraft.value = result.settings.playerUserAgent;
     kugouApiTimeoutDraft.value = result.settings.kugouApiTimeoutSecs;
     playerNetworkTimeoutDraft.value = result.settings.playerNetworkTimeoutSecs;
     hasSavedProxyPassword.value = result.hasProxyPassword;
@@ -150,7 +212,10 @@ onMounted(async () => {
     </template>
 
     <div class="settings-notice">
-      <p>全局代理点击“应用”后立即用于新连接；加速站是否直连由 bypass、系统或 PAC 决定</p>
+      <p>
+        代理、安全 DNS 与 User-Agent 点击“应用”后立即用于新连接；加速站是否直连由 bypass、系统或 PAC
+        决定
+      </p>
     </div>
     <div class="settings-divider"></div>
     <div class="settings-item">
@@ -263,6 +328,41 @@ onMounted(async () => {
     <div class="settings-divider"></div>
     <div class="settings-item">
       <div class="space-y-1">
+        <h3 class="font-semibold">安全 DNS（DoH）</h3>
+        <p class="text-sm text-text-secondary">
+          选中任一 DoH 服务后，所有应用网络出口强制经加密 DNS 解析；仅支持 HTTPS 的 DoH
+          地址，不回退明文 DNS
+        </p>
+      </div>
+      <Select
+        class="w-45 shrink-0"
+        :model-value="dohProviderDraft"
+        :options="dohProviderOptions"
+        aria-label="安全 DNS 服务商"
+        @update:model-value="updateDohProviderDraft"
+      />
+    </div>
+    <template v-if="dohProviderDraft === 'custom'">
+      <div class="settings-divider"></div>
+      <div class="settings-item">
+        <div class="space-y-1">
+          <h3 class="font-semibold">自定义 DoH 地址</h3>
+          <p class="text-sm text-text-secondary">
+            仅接受 https:// 的 RFC 8484 地址；DoH 不可用时域名将无法解析
+          </p>
+        </div>
+        <Input
+          :model-value="dohCustomUrlDraft"
+          placeholder="https://dns.example.com/dns-query"
+          class="w-60! rounded-lg"
+          @update:model-value="dohCustomUrlDraft = String($event ?? '')"
+          @clear="dohCustomUrlDraft = ''"
+        />
+      </div>
+    </template>
+    <div class="settings-divider"></div>
+    <div class="settings-item">
+      <div class="space-y-1">
         <h3 class="font-semibold">GitHub 加速地址</h3>
         <p class="text-sm text-text-secondary">
           用于更新和在线插件；失败后自动切回原始 GitHub，两段均服从全局代理规则
@@ -272,6 +372,58 @@ onMounted(async () => {
         v-model="settingStore.githubProxyUrl"
         placeholder="https://ghfast.top"
         class="w-60! rounded-lg"
+      />
+    </div>
+    <div class="settings-divider"></div>
+    <div class="settings-item">
+      <div class="space-y-1">
+        <h3 class="font-semibold">全局 User-Agent</h3>
+        <p class="text-sm text-text-secondary">
+          留空使用默认 UA；作用于窗口、插件、下载等全局网络栈，不含酷狗接口
+        </p>
+      </div>
+      <Input
+        :model-value="userAgentDraft"
+        placeholder="留空使用默认 UA"
+        maxlength="1024"
+        class="w-60! rounded-lg"
+        @update:model-value="userAgentDraft = String($event ?? '')"
+        @clear="userAgentDraft = ''"
+      />
+    </div>
+    <div class="settings-divider"></div>
+    <div class="settings-item">
+      <div class="space-y-1">
+        <h3 class="font-semibold">酷狗 API User-Agent</h3>
+        <p class="text-sm text-text-secondary">
+          留空使用上游默认 UA；仅对酷狗域名（kugou.com / kgimg.com）的接口请求生效，含协议
+          UA，不影响微信/QQ 登录等第三方请求，与全局 UA 互不影响
+        </p>
+      </div>
+      <Input
+        :model-value="kugouUserAgentDraft"
+        placeholder="留空使用上游默认 UA"
+        maxlength="1024"
+        class="w-60! rounded-lg"
+        @update:model-value="kugouUserAgentDraft = String($event ?? '')"
+        @clear="kugouUserAgentDraft = ''"
+      />
+    </div>
+    <div class="settings-divider"></div>
+    <div class="settings-item">
+      <div class="space-y-1">
+        <h3 class="font-semibold">播放器 User-Agent</h3>
+        <p class="text-sm text-text-secondary">
+          留空使用内置默认 UA；仅作用于原生播放器拉取音频流的网络请求
+        </p>
+      </div>
+      <Input
+        :model-value="playerUserAgentDraft"
+        placeholder="留空使用内置默认 UA"
+        maxlength="1024"
+        class="w-60! rounded-lg"
+        @update:model-value="playerUserAgentDraft = String($event ?? '')"
+        @clear="playerUserAgentDraft = ''"
       />
     </div>
     <div class="settings-divider"></div>

@@ -1,8 +1,10 @@
 import * as embeddedTags from '../src/shared/embeddedMetadata.ts';
+import * as searchHighlight from '../src/shared/searchHighlight.ts';
 import { userIdentity } from './helpers/user-identity.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import { transformSync, buildSync } from 'esbuild';
 import * as vue from 'vue';
@@ -29,7 +31,16 @@ function compile(file, mocks = {}, window = {}) {
   const mod = { exports: {} };
   new Function('require', 'module', 'exports', 'window', 'setTimeout', 'clearTimeout', code)(
     (name) =>
-      name in mocks ? mocks[name] : name === 'pinia' ? pinia : name === 'vue' ? vue : require(name),
+      name in mocks
+        ? mocks[name]
+        : name === 'pinia'
+          ? pinia
+          : name === 'vue'
+            ? vue
+            : // 续播/历史模块会读这个上限，直接给常量，别真去加载渲染层模块。
+              name === '@/utils/historyLimits'
+              ? { HISTORY_MAX_ENTRIES: 500 }
+              : require(name),
     mod,
     mod.exports,
     window,
@@ -139,7 +150,7 @@ test('cloud requests from an earlier login cannot share work with a new session 
 });
 
 const mapperCode = buildSync({
-  entryPoints: [new URL('../src/renderer/utils/mappers/user.ts', import.meta.url).pathname],
+  entryPoints: [fileURLToPath(new URL('../src/renderer/utils/mappers/user.ts', import.meta.url))],
   bundle: true,
   format: 'cjs',
   platform: 'node',
@@ -245,6 +256,10 @@ test('login to another account does not inherit personal data from the prior acc
   assert.equal(s.store.info.extendsInfo.vip, undefined);
 });
 
+// 听歌统计快照计算是无外部依赖的纯函数模块，编译真实实现注入 store 夹具；
+// 否则 compile 产物的相对 require 会以测试目录为基准解析而失败。
+const historyStatsModule = compile('../src/shared/historyStats.ts');
+
 function historyFixture(completeSongMetadata = async (songs) => songs) {
   setActivePinia(createPinia());
   const clock = fakeTimers();
@@ -265,9 +280,16 @@ function historyFixture(completeSongMetadata = async (songs) => songs) {
     '../src/renderer/stores/historyStore.ts',
     {
       '../../shared/embeddedMetadata': embeddedTags,
+      '../../shared/searchHighlight': searchHighlight,
+      '../../shared/historyStats': historyStatsModule,
       '@/utils/logger': logger,
       '@/services/songMetadata': { completeSongMetadata },
       '@/utils/mappers/songMetadata': { needsSongMetadata: (song) => !!song.albumAudioId },
+      // 本地历史按账号隔离后，store 会读取当前账号键
+      '@/stores/user': {
+        useUserStore: () => ({ isLoggedIn: false, accountRevision: 0, info: null }),
+      },
+      '@/utils/userSession': compile('../src/renderer/utils/userSession.ts'),
     },
     { ...clock, electron: { storage } },
   ).useHistoryStore();
@@ -416,15 +438,12 @@ function persistFixture() {
       calls.push(['delete']);
     },
   };
-  let subscriber;
+  // 插件改为 watch 顶层字段后依赖响应式 $state；这里用 reactive 模拟 Pinia store。
   const store = {
     $id: 'example',
-    $state: { count: 0, transient: false },
+    $state: vue.reactive({ count: 0, transient: false }),
     $patch(patch) {
       Object.assign(this.$state, patch);
-    },
-    $subscribe(fn) {
-      subscriber = fn;
     },
   };
   const api = compile(
@@ -432,6 +451,8 @@ function persistFixture() {
     {
       '../../shared/storePersistence': { getStorePersistenceKey: (id) => id },
       '@/utils/logger': logger,
+      // 持久化插件会问「这个窗口是不是只读镜像」：测试跑在主窗口语境，给 false。
+      '@/utils/windowSurface': { isWallpaperSurface: () => false },
     },
     { ...clock, electron: { storage } },
   );
@@ -444,9 +465,10 @@ function persistFixture() {
     store,
     plugin,
     api,
-    change(count) {
+    async change(count) {
       store.$state.count = count;
-      subscriber({}, store.$state);
+      // 等待 watch 的 pre-flush 调度执行，等价于真实组件里的一次渲染周期。
+      await vue.nextTick();
     },
   };
 }
@@ -458,7 +480,7 @@ test('persistence filters hydration using current config and handles read failur
   const failed = persistFixture();
   failed.load.reject(new Error('read error'));
   await failed.api.waitForSqlitePersistHydration();
-  failed.change(2);
+  await failed.change(2);
   failed.clock.run();
   await flush();
   assert.equal(failed.calls.length, 1);
@@ -469,10 +491,10 @@ test('failed writes stay retryable and later snapshots are serialized', async ()
   const s = persistFixture();
   s.load.resolve(null);
   await s.api.waitForSqlitePersistHydration();
-  s.change(1);
+  await s.change(1);
   s.clock.run();
   await flush();
-  s.change(2);
+  await s.change(2);
   s.clock.run();
   await flush();
   assert.equal(s.calls.length, 1, 'second write waits for first completion');
@@ -481,13 +503,13 @@ test('failed writes stay retryable and later snapshots are serialized', async ()
   assert.equal(s.calls.length, 2);
   s.writes[1].reject(new Error('disk full'));
   await flush();
-  s.change(2);
+  await s.change(3);
   s.clock.run();
   await flush();
-  assert.equal(s.calls.length, 3, 'same state retries after failure');
+  assert.equal(s.calls.length, 3, 'a later mutation is persisted after failure');
   s.writes[2].resolve();
   await flush();
-  s.change(2);
+  await s.change(3);
   s.clock.run();
   await flush();
   assert.equal(s.calls.length, 3);
@@ -496,7 +518,7 @@ test('clearing persistence waits for older writes before deleting', async () => 
   const s = persistFixture();
   s.load.resolve(null);
   await s.api.waitForSqlitePersistHydration();
-  s.change(1);
+  await s.change(1);
   s.clock.run();
   await flush();
   const clear = s.plugin.$clearPersistedState();
@@ -512,7 +534,11 @@ test('clearing persistence waits for older writes before deleting', async () => 
 
 test('history excludes native reader snapshots from stored and retained songs', async () => {
   const f = historyFixture();
-  const current = { id: 'native-song', hash: 'native-hash', embeddedMetadata: { lyric: 'Native lyrics' } };
+  const current = {
+    id: 'native-song',
+    hash: 'native-hash',
+    embeddedMetadata: { lyric: 'Native lyrics' },
+  };
   const recording = f.store.recordPlay(current);
   f.load.resolve([]);
   await flush();

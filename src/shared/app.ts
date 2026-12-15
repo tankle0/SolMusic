@@ -1,5 +1,10 @@
 export type ThemeMode = 'light' | 'dark' | 'system';
 
+// 持久化设置可能被写坏（例如把设置键名当成值存进来），这里统一兜回 'system'，
+// 否则 nativeTheme.themeSource 赋值会抛错并让主窗口永远停在未加载状态。
+export const normalizeThemeMode = (value: unknown): ThemeMode =>
+  value === 'light' || value === 'dark' ? value : 'system';
+
 export type CloseBehavior = 'tray' | 'exit';
 
 export type ClosePreferences = {
@@ -70,3 +75,34 @@ export type AppInfoResult = {
   isPrerelease: boolean;
   isPackaged: boolean;
 };
+
+/** 主进程启动阶段网络联通检测结果，供启动页决定是否展示启动异常强提示。 */
+export type StartupNetworkStatus =
+  | { status: 'ok' }
+  | { status: 'offline' }
+  | { status: 'network-unreachable'; error?: string }
+  | {
+      status: 'doh-unreachable';
+      /** 当前 DoH 服务商标识；custom 表示自定义地址。 */
+      provider: string;
+      /** 底层失败原因，供日志/详情使用。 */
+      error?: string;
+    }
+  | {
+      /** 非直连模式下无法通过代理访问网络。 */
+      status: 'proxy-unreachable';
+      /** endpoint：连不上代理服务器；upstream：代理可连接但无法经它访问网络；config：无法获取代理规则。 */
+      detail: 'endpoint' | 'upstream' | 'config';
+      /** 底层失败原因，供日志/详情使用。 */
+      error?: string;
+    }
+  | {
+      /** 用户保存的 DoH 配置无效，本次运行已临时改用默认服务商。 */
+      status: 'doh-fallback';
+      /** 用户保存的 DoH 服务商标识。 */
+      provider: string;
+      /** 本次运行实际使用的 DoH 服务商标识。 */
+      appliedProvider: string;
+      /** 配置无效的原因，供日志/详情使用。 */
+      error?: string;
+    };

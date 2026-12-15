@@ -1030,7 +1030,6 @@ const toggleSocialFollow = async (item: SocialUser) => {
 
   const isCurrent = captureProfileScope();
   const following = item.friendAction === 'follow';
-  let pendingReleased = false;
   socialFollowPending.add(item.userId);
   try {
     let alreadyFollowed = false;
@@ -1080,8 +1079,8 @@ const toggleSocialFollow = async (item: SocialUser) => {
       socialUsers[tab] = applyConfirmedFollow(socialUsers[tab], tab, change);
     }
     item.friendAction = following ? 'unfollow' : 'follow';
-    socialFollowPending.delete(item.userId);
-    pendingReleased = true;
+    // pending 覆盖「写入 + 随后的列表刷新」整段流程：刷新期间提前释放会让用户
+    // 再次点击时发起第二次相反写入，最终状态取决于响应顺序。
     if (alreadyFollowed) toastStore.info('已关注该用户');
     else toastStore.success(following ? '关注成功' : '已取消关注');
     const refreshed = await Promise.all(
@@ -1099,7 +1098,7 @@ const toggleSocialFollow = async (item: SocialUser) => {
       getSocialErrorMessage(error, following ? '关注失败，请稍后重试' : '取消关注失败，请稍后重试'),
     );
   } finally {
-    if (isCurrent() && !pendingReleased) socialFollowPending.delete(item.userId);
+    if (isCurrent()) socialFollowPending.delete(item.userId);
   }
 };
 
@@ -1403,10 +1402,10 @@ const handleLogout = () => {
   showLogoutConfirm.value = true;
 };
 
-const confirmLogout = () => {
+const confirmLogout = (keepAccount: boolean) => {
   showLogoutConfirm.value = false;
   loginDeviceStore.reset();
-  userStore.logout();
+  userStore.logout({ keepAccount });
   router.push('/main');
 };
 
@@ -1817,19 +1816,19 @@ onUnmounted(() => {
       </div>
       <template #footer>
         <Button
-          variant="outline"
-          size="default"
-          :disabled="isSavingProfile"
-          @click="showProfileEditor = false"
-          >取消</Button
-        >
-        <Button
           variant="primary"
           size="default"
           :loading="isSavingProfile"
           :disabled="profileSignatureOverLimit"
           @click="saveProfile"
           >保存修改</Button
+        >
+        <Button
+          variant="outline"
+          size="default"
+          :disabled="isSavingProfile"
+          @click="showProfileEditor = false"
+          >取消</Button
         >
       </template>
     </Dialog>
@@ -2220,7 +2219,6 @@ onUnmounted(() => {
       :description="`移除“${pendingKickDevice?.title || '该设备'}”后，该设备需要重新登录。`"
     >
       <template #footer>
-        <Button variant="outline" size="default" @click="showKickConfirm = false">取消</Button>
         <Button
           variant="danger"
           size="default"
@@ -2231,6 +2229,7 @@ onUnmounted(() => {
         >
           确认移除
         </Button>
+        <Button variant="outline" size="default" @click="showKickConfirm = false">取消</Button>
       </template>
     </Dialog>
   </PageScrollContainer>

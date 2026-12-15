@@ -308,6 +308,7 @@ test('real player-store init restores the transient queue before publishing meta
     './lyric': { useLyricStore: () => lyric },
     './setting': { useSettingStore: () => settings },
     './toast': { useToastStore: () => manager },
+    './historyStore': { useHistoryStore: () => ({ addListenTime: async () => {} }) },
     './user': { useUserStore: () => ({}) },
     '@/utils/logger': { info: noop, warn: noop, error: noop },
     '@/utils/player': { PlayerEngine: Engine },
@@ -315,6 +316,7 @@ test('real player-store init restores the transient queue before publishing meta
       createPlaybackClock: () => () => ({ positionMs: 0 }),
       matchesPendingSeekTarget: () => true,
     },
+    '../../shared/playerSession': contract,
     '../../shared/latestRequestQueue': { createLatestRequestQueue: () => ({ enqueue: noop }) },
     '../../shared/playbackQueueDecision': {},
     '../../shared/audioEffectSupport': { spatialAudioEffectOptions: () => null },
@@ -331,6 +333,11 @@ test('real player-store init restores the transient queue before publishing meta
     './player/listeningTime': {
       createListeningTimeManager: () => ({ flush: async () => {}, resetPosition: noop }),
     },
+    './player/listenHistory': {
+      createListenHistory: () => ({ tick: noop, flush: noop, resetPosition: noop, stop: noop }),
+    },
+    // 本地历史按账号隔离：计时/结算读取当前账号键
+    '@/utils/userSession': { resolveAccountId: () => '0' },
     './player/device': { createDeviceManager: () => manager },
     './player/spatialAudioSupport': { createSpatialAudioSupport: () => manager },
     './player/progressStatus': { shouldShowPlaybackBuffering: () => false },
@@ -344,6 +351,50 @@ test('real player-store init restores the transient queue before publishing meta
       buildMediaMeta: (track) => ({ title: track.name }),
     },
     './playlist/helpers': { toRawSong: (track) => track },
+    // 续播只在这条链路上记账，恢复流程用不到，给最小空壳。
+    './player/resume': {
+      activeResumeClaim: (_state, fromQueues) => fromQueues ?? null,
+      resolveResumeEntry: () => 'single',
+      resolveResumePosition: () => 0,
+      resumeClaimFromQueues: () => null,
+      resumeRecordForScope: () => undefined,
+      resumeRecordOfTrack: () => undefined,
+      rememberResumePosition: () => {},
+      forgetResumeScope: () => {},
+      clearQueueResumeOwnership: () => 0,
+      swapResumeVaultOwner: () => {},
+      registerResumeScope: () => {},
+      adoptTrackIntoScope: () => {},
+      dedupeAlbumAudiobookScopes: () => {},
+      pruneEmptyScopes: () => {},
+      pruneResumeAgainstHistory: () => {},
+      pruneUnreferenced: () => {},
+      dropTrack: () => {},
+      upgradeLegacyPositions: () => {},
+      lineOf: () => undefined,
+      newestLineOf: () => undefined,
+      RESUME_SCOPE_LABEL: {
+        audiobook: '有声',
+        album: '专辑',
+        artist: '歌手',
+        playlist: '歌单',
+      },
+    },
+    '@/plugins/favorites': {
+      favoriteExtensionsRevision: { value: 0 },
+      resetPluginFavoriteExtensions: noop,
+      buildFavoriteViewEventKey: (track, view) => JSON.stringify([track ? track.id : '', view]),
+      resolveTrackFavoriteView: () => ({
+        available: true,
+        known: true,
+        favorite: false,
+        loading: false,
+        busy: false,
+        error: '',
+      }),
+      setPluginFavoriteCurrentTrack: noop,
+      setPluginFavoriteNoticeHandler: noop,
+    },
   };
   const { usePlayerStore } = compile('../src/renderer/stores/player.ts', mocks, {
     electron: {
@@ -395,6 +446,9 @@ test('real player-store init restores the transient queue before publishing meta
     assert.equal(published.at(-1).player.nativeTrackSeq, 14);
     assert.equal(published.at(-1).player.currentTrackSnapshot.id, 'next');
   } finally {
+    // 本文件的 pinia 是 defineStore: (_name, setup) => setup 的空壳，store 的 setup 直接在
+    // 这个 effectScope 里跑，所以续播定时器的 onScopeDispose 归属此 scope，stop() 即可回收；
+    // 生产端由 pinia 的 store scope 持有，store.$dispose() / 组件卸载时同样会执行到。
     scope.stop();
   }
 });

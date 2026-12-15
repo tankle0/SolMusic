@@ -1,6 +1,6 @@
 {
   "name": "echo-music",
-  "version": "2.3.2",
+  "version": "2.3.4-beta.1",
   "description": "EchoMusic desktop client.",
   "license": "GPL-3.0-only",
   "author": {
@@ -16,6 +16,9 @@
     "build:linux": "node scripts/build-native-addon.cjs echo-sqlite-store && node scripts/build-native-addon.cjs echo-audio-player && node scripts/install-server-production.cjs && vue-tsc --noEmit && vite build && electron-builder --linux",
     "preview": "vite preview",
     "lint": "eslint . --ext .vue,.js,.ts,.jsx,.tsx --fix",
+    "lint:check": "eslint . --ext .vue,.js,.ts,.jsx,.tsx",
+    "test": "node --experimental-strip-types --test --test-timeout=60000 \"tests/**/*.test.mjs\" \"tests/**/*.test.ts\"",
+    "test:smoke": "node tests/plugin-resources-electron-smoke.mjs",
     "analyze": "ANALYZE_BUNDLE=1 vite build",
     "format": "prettier --write \"src/**/*.{vue,ts,js,json}\" \"vite.config.mts\" \"tsconfig*.json\""
   },
@@ -58,6 +61,7 @@
     "@vue/devtools-api": "^8.2.1",
     "@vue/eslint-config-prettier": "^10.2.0",
     "@vue/eslint-config-typescript": "^14.7.0",
+    "@vue/server-renderer": "3.5.43",
     "@vueuse/core": "^14.3.0",
     "@webgpu/types": "^0.1.72",
     "autoprefixer": "^10.5.0",
@@ -69,6 +73,7 @@
     "eslint-config-prettier": "^10.1.8",
     "eslint-plugin-prettier": "^5.5.6",
     "eslint-plugin-vue": "^10.9.1",
+    "js-yaml": "^4.1.0",
     "marked": "^18.1.0",
     "pinia": "^4.0.3",
     "postcss": "^8.5.29",
@@ -297,7 +302,7 @@
         "at-spi2-core",
         "(libuuid or libuuid1)",
         "alsa-lib",
-        "libpulse",
+        "(pulseaudio-libs or libpulse0 or libpulse)",
         "pipewire-libs"
       ]
     },

@@ -21,7 +21,6 @@ const props = defineProps<{
   enableSearchQuery?: boolean;
   queueIdPrefix: string;
   searchQuery?: string;
-  showLyricColumn?: boolean;
   songs: Song[];
   sortField: SortField | null;
   sortOrder: SortOrder;
@@ -38,16 +37,16 @@ const emit = defineEmits<{
 }>();
 
 const drawerOpen = ref(false);
-const songListRef = ref<{ scrollToActive?: () => void } | null>(null);
+const songListRef = ref<{ scrollToActive?: () => Promise<boolean> } | null>(null);
 
 const openBatchDrawer = () => {
   if (props.songs.length === 0) return;
   drawerOpen.value = true;
 };
 
-const scrollToActive = () => {
-  songListRef.value?.scrollToActive?.();
-};
+/** 返回是否已经滚到位：当前播放不在结果里时是 false，调用方负责提示。 */
+const scrollToActive = async (): Promise<boolean> =>
+  (await songListRef.value?.scrollToActive?.()) ?? false;
 
 defineExpose({ scrollToActive });
 </script>
@@ -63,9 +62,7 @@ defineExpose({ scrollToActive });
           <div class="search-song-badge-icon">
             <Icon :icon="iconSparkles" width="16" height="16" />
           </div>
-          <span class="text-[15px] font-semibold text-text-main">{{
-            showLyricColumn ? '搜索歌词' : '搜索单曲'
-          }}</span>
+          <span class="text-[15px] font-semibold text-text-main">搜索单曲</span>
         </div>
         <ActionRow
           :play-disabled="sortedSongs.length === 0"
@@ -109,8 +106,6 @@ defineExpose({ scrollToActive });
         :sortField="sortField"
         :sortOrder="sortOrder"
         :showCover="true"
-        :lyricColumn="showLyricColumn"
-        :albumLabel="showLyricColumn ? '歌词' : '专辑'"
         paddingClass="px-0"
         @sort="emit('sort', $event)"
       />
@@ -128,7 +123,7 @@ defineExpose({ scrollToActive });
         :disableInternalFilter="Boolean(enableSearchQuery)"
         :activeId="activeSongId"
         :showCover="true"
-        :showLyricColumn="showLyricColumn"
+        :showAuxiliary="true"
         :enableDefaultDoubleTapPlay="true"
         rowPaddingClass="px-0"
       />

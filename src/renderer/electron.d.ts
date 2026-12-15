@@ -8,6 +8,7 @@ import type { ApiServerStatus } from '../shared/apiServer';
 import type { PluginTcpNativeApi } from '../shared/pluginTcp';
 import type {
   AppInfoResult,
+  StartupNetworkStatus,
   UpdateDownloadResult,
   UpdateInstallResult,
   UpdateState,
@@ -16,6 +17,8 @@ import type { PlayMode } from '../shared/playback';
 import type { PlayerRuntimeSession, PlayerSessionRestore } from '../shared/playerSession';
 import type { TrackTransitionPlaybackInfo } from '../shared/trackTransition';
 import type { TaskbarLyricSettings, TaskbarLyricState } from '../shared/taskbar';
+import type { WallpaperSettings, WallpaperState } from '../shared/wallpaper';
+import type { BootInfo } from '../shared/system';
 import type { SleepTimerAction, SleepTimerActionResult } from '../shared/sleepTimer';
 import type {
   PluginGlobalShortcutRegistrationPayload,
@@ -49,6 +52,8 @@ import type {
   DownloadCommunityAudioEffectResult,
   DspProviderRecord,
   ImportImpulseResponseResult,
+  ResolveCommunityEffectDurationRequest,
+  ResolveCommunityEffectDurationResult,
   SpatialAudioEffectEntry,
 } from '../shared/audio';
 import type {
@@ -125,6 +130,7 @@ import type {
   PluginSetSafeModeResult,
   PluginSqliteCloseResult,
   PluginSqliteDeleteResult,
+  PluginSqliteChangedEvent,
   PluginSqliteExecResult,
   PluginSqliteListResult,
   PluginSqliteOpenOptions,
@@ -164,8 +170,12 @@ import type {
 } from '../shared/plugins';
 import type {
   StorageAppendQueueItemsPayload,
+  StorageHistoryAccountPayload,
+  StorageHistoryAddListenTimePayload,
+  StorageHistoryAddListenTimeResult,
   StorageHistoryEntry,
   StorageHistoryGetEntriesPayload,
+  StorageHistoryListenTotalResult,
   StorageHistoryRecordPlayPayload,
   StorageHistoryRemoveEntriesPayload,
   StoragePlaybackSnapshot,
@@ -280,10 +290,12 @@ export interface IElectronAPI {
     getChangelog: () => Promise<string>;
     relaunch: () => Promise<boolean>;
     onOpenSettings: (func: (section?: string) => void) => () => void;
+    getStartupNetworkStatus: () => Promise<StartupNetworkStatus>;
   };
   share?: {
     copy: (text: string) => Promise<boolean>;
     readClipboard: () => Promise<string>;
+    copyImageToClipboard: (dataUrl: string) => Promise<boolean>;
     captureRectToClipboard: (rect: ShareCaptureRect) => Promise<boolean>;
     onOpen: (func: (target: ShareTarget) => void) => () => void;
   };
@@ -298,6 +310,9 @@ export interface IElectronAPI {
     downloadCommunityAudioEffect: (
       payload: DownloadCommunityAudioEffectRequest,
     ) => Promise<DownloadCommunityAudioEffectResult>;
+    resolveCommunityEffectDuration: (
+      payload: ResolveCommunityEffectDurationRequest,
+    ) => Promise<ResolveCommunityEffectDurationResult>;
     deleteAudioEffect: (filePath: string) => Promise<boolean>;
     reconcileAudioEffects: (files: SpatialAudioEffectEntry[]) => Promise<SpatialAudioEffectEntry[]>;
   };
@@ -416,11 +431,22 @@ export interface IElectronAPI {
     invokeCommand: (command: NowPlayingCommand) => Promise<boolean>;
     onCommand: (func: (command: NowPlayingCommand) => void) => () => void;
   };
+  system: {
+    getBootInfo: () => Promise<BootInfo>;
+  };
+  wallpaper: {
+    getState: () => Promise<WallpaperState>;
+    setEnabled: (enabled: boolean) => Promise<WallpaperState>;
+    setSettings: (settings: Partial<WallpaperSettings>) => Promise<WallpaperState>;
+    reportPluginFrameSupport: (supported: boolean) => Promise<null>;
+    onStateChange: (callback: (state: WallpaperState) => void) => () => void;
+  };
   taskbarLyric: {
     getState: () => Promise<TaskbarLyricState>;
     setEnabled: (enabled: boolean) => Promise<TaskbarLyricState>;
     setSettings: (settings: Partial<TaskbarLyricSettings>) => Promise<TaskbarLyricState>;
-    setContentWidth: (width: number) => void;
+    setContentWidth: (width: number, align?: 'start' | 'center', left?: number) => void;
+    setBlank: (blank: boolean) => void;
     showMain: () => void;
     onStateChange: (callback: (state: TaskbarLyricState) => void) => () => void;
   };
@@ -738,6 +764,8 @@ export interface IElectronAPI {
       close: (pluginId: string, databaseId: string) => Promise<PluginSqliteCloseResult>;
       list: (pluginId: string) => Promise<PluginSqliteListResult>;
       delete: (pluginId: string, name?: string) => Promise<PluginSqliteDeleteResult>;
+      // 订阅任意窗口里本插件数据库的写入；返回退订函数。
+      onChanged: (listener: (event: PluginSqliteChangedEvent) => void) => () => void;
     };
     storage: {
       get: <T = unknown>(pluginId: string, key: string) => Promise<T | null>;
@@ -773,10 +801,19 @@ export interface IElectronAPI {
     recordHistoryPlay: (
       payload: StorageHistoryRecordPlayPayload,
     ) => Promise<StorageHistoryEntry | null>;
+    addHistoryListenTime: (
+      payload: StorageHistoryAddListenTimePayload,
+    ) => Promise<StorageHistoryAddListenTimeResult>;
+    getHistoryListenTotal: (
+      payload?: StorageHistoryAccountPayload,
+    ) => Promise<StorageHistoryListenTotalResult>;
     removeHistoryEntries: (
       payload: StorageHistoryRemoveEntriesPayload,
     ) => Promise<StorageResetResult>;
-    clearHistory: () => Promise<StorageResetResult>;
+    clearHistory: (payload?: StorageHistoryAccountPayload) => Promise<StorageResetResult>;
+    adoptHistoryLegacy: (
+      payload: StorageHistoryAccountPayload,
+    ) => Promise<StorageResetResult>;
     getKv: <T = unknown>(key: string) => Promise<T | null>;
     setKv: (key: string, value: unknown) => Promise<StorageResetResult>;
     deleteKv: (key: string) => Promise<StorageResetResult>;

@@ -103,7 +103,9 @@ const cancelDesktopLyricSessions = () => {
     resize: cancelled.kind === 'resize' ? cancelled.bounds : null,
   };
 };
-const DESKTOP_LYRIC_HOVER_POLL_INTERVAL_MS = 150;
+// 常驻轮询间隔：250ms 对 hover 与解锁按钮的响应性损失不可感知，
+// 却把系统调用频率从 6.7Hz 降到 4Hz；窗口不可见时轮询会自行停止（见 pollDesktopLyricHover）
+const DESKTOP_LYRIC_HOVER_POLL_INTERVAL_MS = 250;
 const desktopLyricPlaybackBridge = createPlaybackBridgeState();
 
 app.on('before-quit', () => {
@@ -474,11 +476,10 @@ const onMainWindowMoveOrResizeEnd = () => {
 
 const bindMainWindowEvents = () => {
   if (desktopLyricMainWindowBound) return;
-  const lyricWin = getDesktopLyricWindow();
-  const mainWin = BrowserWindow.getAllWindows().find(
-    (win) => win !== lyricWin && !win.isDestroyed(),
-  );
-  if (!mainWin) return;
+  // 只跟随真正的主窗口。窗口列表里还可能存在插件窗口、mini 播放器等，
+  // 按“第一个非歌词窗口”猜测会在主窗口销毁重建期间绑错对象。
+  const mainWin = getMainWindow();
+  if (!mainWin || mainWin.isDestroyed()) return;
   desktopLyricMainWindowBound = true;
   mainWin.on('move', onMainWindowMoveOrResize);
   mainWin.on('resize', onMainWindowMoveOrResize);
@@ -491,11 +492,8 @@ const bindMainWindowEvents = () => {
 const unbindMainWindowEvents = () => {
   if (!desktopLyricMainWindowBound) return;
   desktopLyricMainWindowBound = false;
-  const lyricWin = getDesktopLyricWindow();
-  // 查找主窗口，忽略已销毁的窗口和桌面歌词窗口
-  const mainWin = BrowserWindow.getAllWindows().find(
-    (win) => win !== lyricWin && !win.isDestroyed(),
-  );
+  // 与 bind 保持一致，只对真正的主窗口移除监听
+  const mainWin = getMainWindow();
   // 即使找不到主窗口，也要清理定时器
   if (desktopLyricForwardRestoreTimer) {
     clearTimeout(desktopLyricForwardRestoreTimer);
@@ -822,8 +820,12 @@ export const registerDesktopLyricHandlers = () => {
 
   ipcRegistry.registerListener(
     'desktop-lyric:sync-snapshot',
-    (_event, payload: DesktopLyricSnapshotPatch) => {
+    (event, payload: DesktopLyricSnapshotPatch) => {
       if (!payload) return;
+      // 歌词只能由主窗口发布：壁纸/桌面歌词窗口的 store 是镜像来的空壳，
+      // 放它们回推会把空歌词覆盖到正在显示的内容上。
+      const mainWin = getMainWindow();
+      if (!mainWin || mainWin.isDestroyed() || event.sender.id !== mainWin.webContents.id) return;
       let shouldRefreshMenus = false;
       let desktopPatch: DesktopLyricSnapshotPatch = {};
       if (

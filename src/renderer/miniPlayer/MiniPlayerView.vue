@@ -8,6 +8,7 @@ import SliderRoot from '@/components/ui/SliderRoot.vue';
 import Cover from '@/components/ui/Cover.vue';
 import Scrollbar from '@/components/ui/Scrollbar.vue';
 import ProgressBusyOverlay from '@/components/player/ProgressBusyOverlay.vue';
+import LiveStatusDot from '@/components/player/LiveStatusDot.vue';
 import MiniLyricPanel from './MiniLyricPanel.vue';
 import { useVirtualList } from '@/composables/useVirtualList';
 import { usePlaybackProgressStatus } from '@/composables/usePlaybackProgressStatus';
@@ -64,6 +65,9 @@ const { isBusy: isProgressBusy, ariaLabel: progressAriaLabel } = usePlaybackProg
     playback.value?.progressBusyReason ??
     (playback.value?.isProgressBusy === true ? 'buffering' : null),
 );
+// 直播流：无时长、不可 seek，进度条换成 LIVE 徽标（数据由主窗口 payload 驱动）
+const isLiveStream = computed(() => Boolean(playback.value?.isLiveStream));
+const playbackDisplayState = computed(() => playback.value?.displayState ?? 'paused');
 const appearance = ref<MiniPlayerAppearancePayload | null>(null);
 let lastAppearanceKey = '';
 const queue = ref<MiniPlayerQueuePayload | null>(null);
@@ -126,6 +130,9 @@ const lyricArtist = computed(() => playback.value?.artist || 'EchoMusic');
 const lyricLines = computed(() => lyric.value?.lines ?? []);
 const liveLyricIndex = ref(-1);
 const liveLyricTimelineMs = ref(0);
+// 稳定引用对象传给 MiniLyricPanel：高频 timeline 写入只触发子组件 watch，
+// 不再成为本组件（大组件）的 render 依赖
+const liveLyricTimelineSource = { ref: liveLyricTimelineMs };
 const lyricTimeline = createLyricTimeline();
 const stableLyricIndex = createStableLyricIndex();
 
@@ -175,7 +182,8 @@ let lastTimelineRevision = -1;
 const refreshLiveLyricIndex = (options?: { forceSync?: boolean; resetStable?: boolean }) => {
   lyricTimeline.sync(getTimelinePlayback(), options?.forceSync);
   const timelineMs = getLyricTimelineMs();
-  liveLyricTimelineMs.value = timelineMs;
+  // 仅歌词面板可见时写 timeline：面板关闭时不产生 12.5Hz 的无谓响应式写入
+  if (isLyricOpen.value) liveLyricTimelineMs.value = timelineMs;
   const rawIndex = resolveLiveLyricIndex(timelineMs);
   const revision = lyricTimeline.revision;
   const nextIndex =
@@ -187,7 +195,10 @@ const refreshLiveLyricIndex = (options?: { forceSync?: boolean; resetStable?: bo
 };
 
 const syncLyricClockTimer = () => {
-  const shouldRun = Boolean(playback.value?.isPlaying && lyricLines.value.length > 0);
+  // 时钟只服务歌词面板：面板关闭时依靠 4Hz 兜底 watch 刷新行索引即可
+  const shouldRun = Boolean(
+    playback.value?.isPlaying && lyricLines.value.length > 0 && isLyricOpen.value,
+  );
   if (shouldRun && !lyricClockTimer) {
     lyricClockTimer = setInterval(refreshLiveLyricIndex, LYRIC_CLOCK_INTERVAL_MS);
     return;
@@ -773,6 +784,11 @@ const requestClose = () => {
 // 通知主渲染进程歌词面板可见状态，用于动态调整同步频率
 watch(isLyricOpen, (visible) => {
   window.electron?.miniPlayer?.notifyLyricVisibility?.(visible);
+  if (visible) {
+    // 面板打开瞬间立即对齐时间轴并重启时钟，避免首帧歌词位置滞后
+    refreshLiveLyricIndex({ resetStable: true });
+    syncLyricClockTimer();
+  }
 });
 
 watch(
@@ -1029,7 +1045,16 @@ onUnmounted(() => {
           </div>
         </div>
 
+        <!-- 直播流：无时长、不可 seek，进度条换成 LIVE 徽标（红=异常 黄=缓冲 绿=正常） -->
+        <div v-if="isLiveStream" class="mini-live-row">
+          <LiveStatusDot
+            :display-state="playbackDisplayState"
+            :busy-reason="playback?.progressBusyReason ?? null"
+            :is-playing="Boolean(playback?.isPlaying)"
+          />
+        </div>
         <SliderRoot
+          v-else
           class="mini-progress echo-slider echo-slider-progress no-drag"
           :model-value="progressValue"
           :max="playback?.duration || 100"
@@ -1064,7 +1089,7 @@ onUnmounted(() => {
         :lyric-style="appearance?.lyricStyle"
         :visible="isLyricOpen"
         :expand-direction="expandDirection"
-        :timeline-ms="liveLyricTimelineMs"
+        :timeline-source="liveLyricTimelineSource"
         :seek-timestamp="playback?.seekTimestamp ?? 0"
         :aria-hidden="!isLyricOpen"
       />
@@ -1507,6 +1532,18 @@ button:disabled {
   cursor: pointer;
   display: flex;
   align-items: center;
+}
+
+/* 直播流的 LIVE 徽标占位与 mini-progress 同一足迹，整组居中 */
+.mini-live-row {
+  position: absolute;
+  left: 91px;
+  right: 16px;
+  bottom: 5px;
+  height: 16px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
 }
 
 .mini-queue {

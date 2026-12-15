@@ -10,14 +10,21 @@ import { executeShortcutCommand } from '@/utils/shortcuts';
 import { setWithLimit } from '@/utils/lruMap';
 import type { Song } from '@/models/song';
 import { resolveFavoriteSongKey } from '@/stores/playlist/helpers';
+import {
+  favoriteExtensionsRevision,
+  isPluginCustomSong,
+  pluginFavoriteStateForSong,
+} from '@/plugins/favorites';
 import type {
   NowPlayingCommand,
   NowPlayingPlaybackPayload,
   NowPlayingSnapshotPatch,
 } from '../../shared/nowPlaying';
 import { isNowPlayingCommand } from '../../shared/nowPlaying';
-import { normalizeLyricLinePayload } from '../../shared/lyrics';
+import { getLyricLinesIdentity, normalizeLyricLinePayload } from '../../shared/lyrics';
 import type { ShortcutCommand } from '../../shared/shortcuts';
+import { portraitLyricCollapsed } from '@/views/lyric/portraitCollapseState';
+import { normalizeGlobalLyricOffsetMs } from '../../shared/lyricOffset';
 
 const NOW_PLAYING_PROGRESS_SYNC_INTERVAL_MS = 120;
 const LYRIC_OFFSET_STEP_MS = 500;
@@ -81,6 +88,8 @@ const isCurrentTrackFromFavoritesQueue = (track: Song) => {
 const resolveFavoriteState = (track: Song): boolean => {
   const playerStore = usePlayerStore();
   const playlistStore = usePlaylistStore();
+  // 插件自定义曲目的收藏由插件提供方维护，不进入酷狗收藏缓存。
+  if (isPluginCustomSong(track)) return pluginFavoriteStateForSong(track).favorite;
   const cacheKey = resolveFavoriteCacheKey(track, playerStore.currentTrackId);
 
   if (playlistStore.isFavoriteSong(track)) {
@@ -199,6 +208,9 @@ export const initNowPlayingSync = async () => {
       ...(includeLines ? { lines: activeLines } : {}),
       currentIndex: currentIndex.value,
       timeOffset: currentTimeOffset.value,
+      // 偏移的两份来源各送各的：镜像窗口只需要事实，不需要替主窗口做减法。
+      trackTimeOffset: lyricStore.currentTrackTimeOffset,
+      globalTimeOffset: normalizeGlobalLyricOffsetMs(lyricStore.globalTimeOffsetMs),
       wantTranslation: wantTranslation.value,
       wantRomanization: wantRomanization.value,
       textConversionMode: textConversionMode.value,
@@ -227,12 +239,30 @@ export const initNowPlayingSync = async () => {
 
   const syncLyricSnapshot = () => {
     const nextLyricBody = buildLyricPayload(true);
-    const nextKey = JSON.stringify(nextLyricBody);
+    // 轻量签名替代全量 JSON.stringify：行数组以引用身份去重（O(1)），
+    // 避免每次同步对几十至几百 KB 的行数组做两次全量序列化
+    const nextKey = [
+      nextLyricBody.trackId ?? '',
+      getLyricLinesIdentity(displayLines.value),
+      displayLines.value.length,
+      displayRevision.value,
+      loadedHash.value,
+      nextLyricBody.wantTranslation,
+      nextLyricBody.wantRomanization,
+      nextLyricBody.textConversionMode,
+      nextLyricBody.hasTranslation,
+      nextLyricBody.hasRomanization,
+      nextLyricBody.timeOffset,
+      nextLyricBody.mode,
+      nextLyricBody.isLoading,
+      nextLyricBody.tips,
+      nextLyricBody.syncWarning,
+    ].join('\u001f');
     if (nextKey === lastSyncedLyricKey) return;
     lyricRevision += 1;
     const lyric = { ...nextLyricBody, revision: lyricRevision };
     sendPatch({ playback: buildPlaybackPayload(), lyric });
-    lastSyncedLyricKey = JSON.stringify(lyric);
+    lastSyncedLyricKey = nextKey;
     lastSyncedPlaybackKey = '';
   };
 
@@ -243,6 +273,9 @@ export const initNowPlayingSync = async () => {
       floatingSurfaceFrosted: themeStore.floatingSurfaceFrosted,
       accentColor: themeStore.accentColor,
       fontFamily: settingStore.buildGlobalFontFamily(),
+      lyricsPageProvider: settingStore.lyricsPageProvider,
+      lyricViewMode: settingStore.lyricViewMode,
+      portraitLyricCollapsed: portraitLyricCollapsed.value,
     };
     const nextKey = JSON.stringify(appearance);
     if (nextKey === lastSyncedAppearanceKey) return;
@@ -327,10 +360,12 @@ export const initNowPlayingSync = async () => {
         seekTimestamp,
         favorites,
         favoritesLoaded,
+        favoriteExtensionsRevision,
         () => resolveCurrentPlaybackQueue()?.songs?.length ?? 0,
       ],
       scheduleProgressSync,
-      { deep: true },
+      // favorites/currentTrackSnapshot 均为整体替换更新（无字段级原地修改），无需 deep traverse
+      {},
     ),
     watch(
       [
@@ -356,6 +391,9 @@ export const initNowPlayingSync = async () => {
         themeStore.cssTokens,
         themeStore.floatingSurfaceFrosted,
         settingStore.globalFont,
+        settingStore.lyricsPageProvider,
+        settingStore.lyricViewMode,
+        portraitLyricCollapsed.value,
       ],
       syncAppearanceSnapshot,
       { immediate: true },

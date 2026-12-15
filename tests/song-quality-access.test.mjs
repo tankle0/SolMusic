@@ -3,6 +3,7 @@ import { userSessionWatch } from './helpers/user-session.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { buildSync, transformSync } from 'esbuild';
 import * as vue from 'vue';
 import { createPinia, defineStore } from 'pinia';
@@ -403,6 +404,26 @@ test('profile refresh updates playback permissions without opening the popup', a
   assert.deepEqual(f.calls, { songs: 3, vip: 3 });
 });
 
+test('profile refresh during playback resolution does not abort source resolution', async (t) => {
+  const pending = deferred();
+  const started = deferred();
+  const f = setupPlayback(t, {
+    song: () => {
+      started.resolve();
+      return pending.promise;
+    },
+  });
+  const resolving = f.resolver.resolveAudioUrl(f.track);
+  await started.promise;
+  // 启动阶段 fetchUserInfoOnce 会在音源解析过程中递增资料刷新版本号。
+  f.user.userInfoRevision++;
+  pending.resolve(playbackPayload());
+  const result = await resolving;
+  assert.equal(result.url, 'audio');
+  assert.equal(result.failureReason, undefined);
+  assert.ok(f.urlCalls.length > 0);
+});
+
 test(
   'old account privilege completion cannot issue URLs using the next account',
   { timeout: 2000 },
@@ -427,7 +448,7 @@ test(
 
 const userMapper = evaluate(
   buildSync({
-    entryPoints: [new URL('../src/renderer/utils/mappers/user.ts', import.meta.url).pathname],
+    entryPoints: [fileURLToPath(new URL('../src/renderer/utils/mappers/user.ts', import.meta.url))],
     bundle: true,
     format: 'cjs',
     platform: 'node',
@@ -627,6 +648,18 @@ const controlsFixture = (t, api, user) => {
     '@/utils/format': { formatCompactBytes: () => '' },
     '@/services/cloudAudioIndex': { getCloudAudioSourceForSong: async () => null },
     '@/icons': {},
+    '@/plugins/favorites': {
+      isPluginCustomSong: () => false,
+      resolveTrackFavoriteView: (song, catalogFavorite) => ({
+        available: true,
+        known: true,
+        favorite: song && typeof catalogFavorite === 'function' ? catalogFavorite(song) : false,
+        loading: false,
+        busy: false,
+        error: '',
+      }),
+      togglePluginFavoriteForSong: () => {},
+    },
   });
   return { ...f, player, settings, selections, controls: controlsModule.usePlayerControls() };
 };

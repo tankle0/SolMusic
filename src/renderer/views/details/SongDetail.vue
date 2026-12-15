@@ -1,9 +1,11 @@
 <script setup lang="ts">
 import Tag from '@/components/ui/Tag.vue';
 import { useRouteTabs } from '@/composables/useRouteTabs';
+import { useTabDoubleClickTop, type PageScrollHandle } from '@/composables/useTabDoubleClickTop';
 import PageStickyHeader from '@/components/ui/PageStickyHeader.vue';
 defineOptions({ name: 'song-detail-page' });
 import { ref, onMounted, onBeforeUnmount, computed, watch, nextTick } from 'vue';
+import { useElementSize } from '@vueuse/core';
 import { useRoute, useRouter } from 'vue-router';
 import {
   getMusicComments,
@@ -23,6 +25,7 @@ import { completeSongMetadata } from '@/services/songMetadata';
 import { needsSongMetadata } from '@/utils/mappers/songMetadata';
 import { readPositiveId } from '@/utils/mappers/shared';
 import { getSongEffectTags, getSongQualityTags } from '@/utils/song';
+import { buildArtistLinks } from '@/utils/artistLinks';
 import Tabs from '@/components/ui/Tabs.vue';
 import TabsList from '@/components/ui/TabsList.vue';
 import TabsTrigger from '@/components/ui/TabsTrigger.vue';
@@ -30,6 +33,7 @@ import TabsContent from '@/components/ui/TabsContent.vue';
 import CustomTabBar from '@/components/ui/CustomTabBar.vue';
 import CommentComposer from '@/components/music/CommentComposer.vue';
 import CommentList from '@/components/music/CommentList.vue';
+import ArtistLinks from '@/components/music/ArtistLinks.vue';
 import SliverHeader from '@/components/music/DetailPageSliverHeader.vue';
 import ActionRow from '@/components/music/DetailPageActionRow.vue';
 import DetailPageError from '@/components/music/DetailPageError.vue';
@@ -418,17 +422,33 @@ const songArtistId = computed(() => {
   return resolveNumericId(raw);
 });
 
-const canOpenArtist = computed(() => isMusicType.value && songArtistId.value !== null);
+// 与 Next 一致：优先使用结构化歌手逐个跳转；详情接口只返回合并歌手名时再拆分文本。
+const songArtistLinks = computed(() =>
+  buildArtistLinks(
+    detailSong.value?.artists?.length ? detailSong.value.artists : detailSong.value?.singers,
+    songArtist.value,
+    songArtistId.value,
+  ),
+);
+
+// 头部歌手与下方元信息在同一列，用元信息行宽度作为歌手链接的可用宽度。
+const metaLineRef = ref<HTMLElement | null>(null);
+const { width: metaLineWidth } = useElementSize(metaLineRef);
+const artistLinksWidth = computed(() =>
+  metaLineWidth.value > 0 ? metaLineWidth.value : Number.POSITIVE_INFINITY,
+);
+
 const canOpenAlbum = computed(() => {
   const albumId = resolveNumericId(songAlbumId.value);
   return isMusicType.value && albumId !== null;
 });
 
-const openArtistDetail = () => {
-  if (!canOpenArtist.value || songArtistId.value === null) return;
+const openArtistDetail = (artistIdText: string) => {
+  const artistId = resolveNumericId(artistIdText);
+  if (artistId === null) return;
   router.push({
     name: 'artist-detail',
-    params: { id: String(songArtistId.value) },
+    params: { id: String(artistId) },
   });
 };
 
@@ -638,6 +658,9 @@ const scrollChipRowToActive = (container: HTMLElement | null) => {
 import { useScrollContainer } from '@/composables/usePageScroll';
 
 const scrollContainerRef = useScrollContainer();
+
+const pageScrollRef = ref<PageScrollHandle | null>(null);
+const { onTabPointerDown, onTabDoubleClick } = useTabDoubleClickTop(() => pageScrollRef.value);
 const commentSentinelRef = ref<HTMLElement | null>(null);
 let commentLoadMoreObserver: IntersectionObserver | null = null;
 
@@ -1316,7 +1339,11 @@ watch(total, (value) => {
 </script>
 
 <template>
-  <PageScrollContainer class="comment-page-container" :back-to-top-threshold="360">
+  <PageScrollContainer
+    ref="pageScrollRef"
+    class="comment-page-container"
+    :back-to-top-threshold="360"
+  >
     <div class="comment-page bg-bg-main min-h-full">
       <DetailPageSkeleton
         v-if="isMusicType && detailLoading && !hasSongContent"
@@ -1342,19 +1369,17 @@ watch(total, (value) => {
       >
         <template #details>
           <div class="song-detail-header">
-            <Button
-              variant="unstyled"
-              size="none"
-              v-if="songArtist"
-              type="button"
-              class="song-detail-artist"
-              :class="{ 'is-link': canOpenArtist }"
-              :disabled="!canOpenArtist"
-              @click="openArtistDetail"
-            >
-              {{ songArtist }}
-            </Button>
-            <div v-if="isMusicType" class="song-detail-meta-line">
+            <div v-if="songArtistLinks.length > 0" class="song-detail-artist">
+              <!-- 非音乐类型保持旧的“只展示不跳转”行为 -->
+              <ArtistLinks
+                :artists="songArtistLinks"
+                :available-width="artistLinksWidth"
+                :links-enabled="isMusicType"
+                :require-complete-name="true"
+                @artist-requested="openArtistDetail"
+              />
+            </div>
+            <div v-if="isMusicType" ref="metaLineRef" class="song-detail-meta-line">
               <Button
                 variant="unstyled"
                 size="none"
@@ -1437,7 +1462,11 @@ watch(total, (value) => {
               class="comment-main-tabs sticky z-120 bg-bg-main"
               :style="{ top: `${tabsTop}px` }"
             >
-              <TabsList class="comment-main-tab-list">
+              <TabsList
+                class="comment-main-tab-list"
+                @pointerdown="onTabPointerDown"
+                @dblclick="onTabDoubleClick"
+              >
                 <TabsTrigger value="detail" class="comment-main-tab-trigger">详情</TabsTrigger>
                 <TabsTrigger value="comment" class="comment-main-tab-trigger">评论</TabsTrigger>
               </TabsList>
@@ -1735,7 +1764,7 @@ watch(total, (value) => {
           </div>
           <CommentComposer
             class="comment-composer-bottom"
-            :resource="{ type, id: String(id), name: resourceTitle }"
+            :resource="{ type: type ?? 'music', id: String(id), name: resourceTitle }"
             @sent="fetchComments(true)"
           />
         </template>
@@ -1818,7 +1847,6 @@ watch(total, (value) => {
   text-align: left;
 }
 
-.song-detail-artist.is-link,
 .song-detail-meta-link.is-link {
   cursor: pointer;
 }

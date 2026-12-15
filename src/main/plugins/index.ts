@@ -6,7 +6,6 @@ import { statSync } from 'fs';
 import fs from 'fs/promises';
 import { tmpdir } from 'os';
 import { extname, isAbsolute, join, resolve } from 'path';
-import { coerce as semverCoerce, gt as semverGt, valid as semverValid } from 'semver';
 import type {
   EchoPluginDescriptor,
   EchoPluginManifest,
@@ -57,6 +56,7 @@ import {
   applyGithubAcceleratorUrl as applyGithubProxyUrl,
   runGithubAcceleratorFallback,
 } from '../../shared/githubAccelerator';
+import { attachFetchErrorContext, classifyNetworkError } from '../../shared/networkErrorClassifier';
 import { getKvStorage } from '../storage/kv';
 import { onKvChange } from '../storage/kvEvents';
 import { createPluginMetadataRegistry } from './metadata';
@@ -86,6 +86,7 @@ import {
   appendUrlCacheKey,
   getEchoMusicCompatibility,
   getManifestIconSource,
+  isMarketplaceUpdateAvailable,
   isSupportedPluginImage,
   toDescriptor,
   validateManifest,
@@ -95,8 +96,9 @@ import { createPluginFileApi } from './fs';
 import { createPluginProcessApi } from './process';
 import { createPluginInstaller } from './installer';
 import { requestPluginNetwork } from './network';
-import { PluginTcpError, pluginTcpManager } from './tcp';
+import { PluginTcpError, pluginTcpManager, setPluginTcpLookupProvider } from './tcp';
 import { networkFetch } from '../networkPolicy';
+import { getDohLookup } from '../dohResolver';
 import {
   closePluginWebServer,
   closePluginWebServers,
@@ -124,6 +126,9 @@ import {
 } from './sqlite';
 
 export { normalizePluginId } from './common';
+
+// 插件 TCP 的 host 解析与应用级 DoH 共用同一解析器；未启用 DoH 时保持系统 DNS。
+setPluginTcpLookupProvider(getDohLookup);
 
 type PluginEnabledState = Record<string, boolean>;
 type PluginRuntimeSession = {
@@ -1296,6 +1301,7 @@ const normalizeMarketplaceSource = (
     updatedAt: Number(source?.updatedAt) || now,
     lastFetchedAt: Number(source?.lastFetchedAt) || 0,
     lastError: String(source?.lastError || ''),
+    lastErrorDetail: source?.lastErrorDetail ?? null,
   };
 };
 
@@ -1587,14 +1593,24 @@ const fetchMarketplaceText = async (url: string, githubProxyUrl?: string, forceN
     headers.Pragma = 'no-cache';
   }
   const fetchText = async (targetUrl: string) => {
-    const response = await fetchWithTimeout(
-      targetUrl,
-      { headers },
-      PLUGIN_MARKETPLACE_FETCH_TIMEOUT_MS,
-      '插件源请求超时，请检查网络或 GitHub 加速地址',
-    );
-    if (!response.ok) throw new Error(`请求失败 (${response.status})`);
-    return response.text();
+    try {
+      const response = await fetchWithTimeout(
+        targetUrl,
+        { headers },
+        PLUGIN_MARKETPLACE_FETCH_TIMEOUT_MS,
+        '插件源请求超时，请检查网络或 GitHub 加速地址',
+      );
+      if (!response.ok) {
+        throw attachFetchErrorContext(new Error(`请求失败 (${response.status})`), {
+          statusCode: response.status,
+          failedUrl: targetUrl,
+        });
+      }
+      return await response.text();
+    } catch (error) {
+      // 附带实际失败的 URL，供错误分类与「显示详情」弹窗展示。
+      throw attachFetchErrorContext(error, { failedUrl: targetUrl });
+    }
   };
   return runGithubAcceleratorFallback({
     acceleratorEnabled: acceleratedUrl !== bustedUrl,
@@ -1697,6 +1713,8 @@ const fetchMarketplaceSourceCatalog = async (
           result.failedCount > 0
             ? `部分插件刷新失败，已使用缓存 ${result.recoveredCount}/${result.failedCount}`
             : '',
+        // 刷新成功（或仅部分插件降级）后清除网络错误详情，避免残留旧的失败记录。
+        lastErrorDetail: null,
       },
       plugins: result.plugins.map((plugin) => ({
         ...plugin,
@@ -1704,10 +1722,13 @@ const fetchMarketplaceSourceCatalog = async (
       })),
     };
   } catch (error) {
+    // 将原始错误分类为友好文案，原始信息保留在 lastErrorDetail 供「显示详情」弹窗查看。
+    const detail = classifyNetworkError(error, { url: source.url });
     return {
       source: {
         ...source,
-        lastError: error instanceof Error ? error.message : '插件源刷新失败',
+        lastError: detail.title,
+        lastErrorDetail: detail,
         updatedAt: Date.now(),
       },
       plugins: previousPlugins
@@ -1719,16 +1740,6 @@ const fetchMarketplaceSourceCatalog = async (
         })),
     };
   }
-};
-
-const getComparableVersion = (value: string) =>
-  semverValid(value) ?? semverCoerce(value)?.version ?? '';
-
-const isMarketplaceVersionGreater = (candidate: string, current: string) => {
-  const nextVersion = getComparableVersion(candidate);
-  const currentVersion = getComparableVersion(current);
-  if (nextVersion && currentVersion) return semverGt(nextVersion, currentVersion);
-  return candidate.localeCompare(current, undefined, { numeric: true, sensitivity: 'base' }) > 0;
 };
 
 const hydrateMarketplacePlugins = async (
@@ -1747,15 +1758,17 @@ const hydrateMarketplacePlugins = async (
     .filter((plugin) => enabledSourceIds.has(plugin.sourceId))
     .map((plugin) => {
       const installed = installedById.get(plugin.id);
+      const compatibility = getEchoMusicCompatibility(plugin.manifest);
       return {
         ...plugin,
         iconUrl: applyGithubProxyUrl(plugin.iconUrl, githubProxyUrl),
         installed: Boolean(installed),
         installedVersion: installed?.version ?? '',
         updateAvailable: installed
-          ? isMarketplaceVersionGreater(plugin.version, installed.version)
+          ? // 目录版本不兼容（主程序版本或平台）时不视为可更新，由兼容性提示统一解释
+            isMarketplaceUpdateAvailable(compatibility, plugin.version, installed.version)
           : false,
-        compatibility: getEchoMusicCompatibility(plugin.manifest),
+        compatibility,
         stats: getEmptyMarketplaceStats(),
       };
     });
@@ -1934,7 +1947,13 @@ export const listPluginMarketplace = async (
     if (replacements.size) setMarketplaceCache(cache);
     nextSources = sources.map((source) => {
       const result = fetched.find((item) => item.source.id === source.id);
-      return result ? { ...source, lastError: result.source.lastError } : source;
+      return result
+        ? {
+            ...source,
+            lastError: result.source.lastError,
+            lastErrorDetail: result.source.lastErrorDetail ?? null,
+          }
+        : source;
     });
     log.info('[PluginUpdates] installed plugin check finished', {
       installedCount: installedIds.size,

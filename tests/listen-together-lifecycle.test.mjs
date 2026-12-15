@@ -36,7 +36,11 @@ const shared = load('../src/renderer/utils/mappers/shared.ts', {
   '../cover': cover,
   '../../../shared/object': object,
 });
-const mapper = load('../src/renderer/utils/mappers/song.ts', { './shared': shared });
+const highlight = load('../src/renderer/utils/highlight.ts', {});
+const mapper = load('../src/renderer/utils/mappers/song.ts', {
+  './shared': shared,
+  '../highlight': highlight,
+});
 const utils = load('../src/renderer/utils/listenTogether.ts', {
   '@/utils/cover': cover,
   '@/utils/mappers/song': mapper,
@@ -845,12 +849,15 @@ function pageFixture(t) {
       ),
     },
     pinia,
+    // PR 让这几个组件用上了 tooltip 指令，测试里给个空实现。
+    '@/components/ui/tooltip': { vTooltip: {} },
     'vue-router': {
       useRoute: () => vue.reactive({ name: 'listen-together', query: {} }),
       useRouter: () => ({ push() {}, replace() {} }),
     },
     '@/utils/watchUserSession': userSessionWatch,
     '@/utils/userSession': session,
+    '@/components/ui/tooltip': { vTooltip: {} },
 
     '@/utils/composerKeyboard': keyboard,
     '@/api/listenTogether': f.api,

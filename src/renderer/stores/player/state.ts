@@ -13,6 +13,50 @@ import type {
 import { DEFAULT_PLAYER_VOLUME } from '../../../shared/playback';
 import { createSleepTimerState } from './sleepTimer';
 
+/** 续播进度：一条记录线上一首曲目的进度。entry 说明它属于哪条线（audiobook:1 / album:1 / single）。 */
+export interface ResumePosition {
+  position: number;
+  duration: number;
+  updatedAt: number;
+  entry: string;
+  /** 这首歌 / 这一章的标题，给搜索页卡片显示「上次听到哪一章」。 */
+  title?: string;
+}
+
+/** 详情页续播条目：kind 决定它属于哪个桶（有声 / 专辑 / 歌手 / 歌单）。 */
+export interface ResumeScopeRef {
+  kind: 'audiobook' | 'album' | 'artist' | 'playlist';
+  id: string;
+  /** 详情页名称，给搜索页卡片显示。 */
+  name: string;
+  /** 封面地址，给搜索页卡片显示。 */
+  cover: string;
+  /** 上次听到哪一首（或哪一章）；空串表示只登记过、还没听过。 */
+  trackId: string;
+  updatedAt: number;
+  /** 歌单桶专用：路由里的 collection 串（详情接口只认它，桶 id 是歌单自己的数字 id）。 */
+  routeId?: string;
+  /** 歌单桶专用：路由上的 type（user / special / album）。 */
+  routeType?: string;
+}
+
+/**
+ * 按账号归档的续播数据快照：live 的 resumePositions/resumeScopes 只属于
+ * resumeVaultOwner 一个账号，其余账号的都存在这里，切账号时整体换装。
+ */
+export interface ResumeVaultEntry {
+  positions: Record<string, ResumePosition | Record<string, ResumePosition>>;
+  scopes: ResumeScopeRef[];
+  /** 归档时间，vault 容量超限时按它淘汰最旧的账号。 */
+  savedAt: number;
+}
+
+/** 这次起播由哪个详情页认领；null 表示不是详情页点播，进度只记单曲线。 */
+export interface ResumeClaim {
+  kind: ResumeScopeRef['kind'];
+  id: string;
+}
+
 const createPlaybackIntent = (): PlaybackIntent => ({
   seq: 0,
   trackId: null,
@@ -42,6 +86,25 @@ export const createPlayerState = () => ({
   volume: DEFAULT_PLAYER_VOLUME,
   lastNonZeroVolume: DEFAULT_PLAYER_VOLUME,
   currentTime: 0,
+  /**
+   * 续播进度：曲目 id → 记录线（entry）→ 进度；同一首在不同卡上各记各的。
+   * 旧快照里这一层只有「曲目 → 进度」，读到时由 resume.ts 就地升级成两层，
+   * 因此类型上把两种形状都算作合法值，读写处一律先过 isResumeRecord 判定。
+   */
+  resumePositions: {} as Record<string, ResumePosition | Record<string, ResumePosition>>,
+  /** 详情页续播桶：有声 / 专辑 / 歌单 / 歌手各 20 条，顺序即 LRU。 */
+  resumeScopes: [] as ResumeScopeRef[],
+  /**
+   * 续播桶按账号隔离：live 的 resumePositions/resumeScopes 只属于 resumeVaultOwner
+   * 这一个账号，切账号时整个换装（见 resume.ts 的 swapResumeVaultOwner）。
+   * 键为账号 id（匿名 "0"）；空 owner 只在老数据还没遇到账号键时出现（就地收编）。
+   */
+  resumeVault: {} as Record<string, ResumeVaultEntry>,
+  resumeVaultOwner: '' as string,
+  /** 当前这次起播的认领来源；不持久化，换队列/换入口时会重设。 */
+  resumeClaim: null as ResumeClaim | null,
+  /** 用户刚删掉的那张续播卡（entry 串）；本次播放不再认领它，换一次起播就清空。 */
+  resumeClaimMuted: null as string | null,
   // EOF survives pause events; resuming an exhausted source must reload it.
   playbackEnded: false,
   currentTimeUpdatedAt: 0,
@@ -110,6 +173,9 @@ export const createPlayerState = () => ({
   // 期间 timeUpdate/durationChange 收到的多为上一首在 loadFile 替换前后的残留回报，一律丢弃，
   // 避免进度条切歌时先跳到旧值再归零。
   awaitingTrackLoad: false,
+  // 直播流时间轴（HLS live 等）：引擎 file-loaded 上报 capabilities.timelineKind==='live' 时置 true。
+  // 直播不可 seek、无时长；暂停恢复按"重新加入直播"语义重走解析加载。
+  isLiveStream: false,
   // 卡死恢复：恢复期间 UI 停在断点位置，忽略 reload 过程中 player 回报的归零/回跳值，避免进度条跳动
   stallRecovering: false,
   stallRecoverTarget: 0,

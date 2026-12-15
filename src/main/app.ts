@@ -1,10 +1,10 @@
-import { app, BrowserWindow, dialog, globalShortcut } from 'electron';
+import { app, BrowserWindow, dialog, globalShortcut, type BaseWindow } from 'electron';
 import { initLogger, setDiagnosticStateListener } from './logger';
 import log from './logger';
 import { startEventLoopMonitor, stopEventLoopMonitor } from './eventLoopMonitor';
 import { initApiServer } from './server';
 import { registerIpcHandlers } from './ipc';
-import { createWindow, getMainWindow } from './window';
+import { createWindow, getMainWindow, requestMainWindowClose } from './window';
 import { restoreActiveWindowMode, showMainWindowMode } from './window/modeController';
 import { setActiveWindowMode } from './window/mode';
 import { createDockMenu, destroyTray, initTray, refreshTray } from './tray';
@@ -32,7 +32,9 @@ import { setupThumbarButtons } from './thumbar';
 import { setupTaskbarThumbnail, destroyTaskbarThumbnail } from './taskbarThumbnail';
 import { refreshTaskbarProgress } from './taskbarProgress';
 import { restoreTaskbarPlayer, cleanupTaskbarPlayer } from './taskbarMediaBar';
+import { restoreWallpaper, cleanupWallpaper } from './wallpaper';
 import { configureApplicationMenu, configureWebContentsShortcuts } from './applicationMenu';
+import { configureEditContextMenu } from './editContextMenu';
 import { logMainMemory } from './diagnostics/memory';
 import {
   flushPendingShareTargets,
@@ -44,6 +46,7 @@ import { isUpdateInstallQuitRequested } from './updateInstallQuit';
 import type { PlayerController } from './player/controller';
 import { initializeNetworkSettings } from './networkSettings';
 import { installNetworkPolicyLifecycle, recoverNetworkAfterWake } from './networkPolicy';
+import { checkStartupNetwork, trackStartupNetworkCheck } from './startupNetwork';
 
 const WM_TASKBARCREATED = 0x031a;
 const playerRef: { current: PlayerController | null } = { current: null };
@@ -126,10 +129,18 @@ if (!gotTheLock) {
     getMainWindow()?.webContents.send('app:open-settings');
   };
 
+  // ⌘W / Ctrl+W 与主窗口关闭按钮一致；其他窗口有各自的关闭入口
+  const closeWindowFromShortcut = (window: BaseWindow) => {
+    if (window === getMainWindow()) requestMainWindowClose();
+  };
+
   app.on('web-contents-created', (_event, contents) => {
     configureWebContentsShortcuts(contents, {
       openSettings: openSettingsFromNativeShell,
+      closeWindow: closeWindowFromShortcut,
     });
+    // 输入框右键编辑菜单（剪切/复制/粘贴/全选），对所有窗口与 iframe 生效
+    configureEditContextMenu(contents);
   });
 
   app.whenReady().then(async () => {
@@ -144,8 +155,35 @@ if (!gotTheLock) {
       app.quit();
       return;
     }
+    // 启动网络检测与窗口创建并行执行；结果由启动页读取，失败时展示启动异常强提示。
+    const startupNetworkCheck = checkStartupNetwork();
+    trackStartupNetworkCheck(startupNetworkCheck);
+    void startupNetworkCheck.then((result) => {
+      if (result.status === 'offline') {
+        log.info('[DoH] Startup connectivity check skipped: system offline');
+        return;
+      }
+      if (result.status === 'network-unreachable') {
+        log.warn('[Network] Startup connectivity probe failed', { error: result.error });
+        return;
+      }
+      if (result.status === 'proxy-unreachable') {
+        log.warn('[Network] Startup connectivity probe failed: proxy path unavailable', {
+          detail: result.detail,
+          error: result.error,
+        });
+        return;
+      }
+      if (result.status === 'doh-unreachable') {
+        log.warn('[DoH] Startup connectivity check failed', {
+          provider: result.provider,
+          error: result.error,
+        });
+      }
+    });
     configureApplicationMenu({
       openSettings: openSettingsFromNativeShell,
+      closeWindow: closeWindowFromShortcut,
     });
     await logMainMemory('ready:start');
 
@@ -210,6 +248,7 @@ if (!gotTheLock) {
     await logMainMemory('after app icons');
     await createWindow();
     restoreTaskbarPlayer();
+    restoreWallpaper();
     await logMainMemory('after main window');
     openShareUrlFromArgv(process.argv);
     flushPendingShareTargets();
@@ -285,6 +324,7 @@ if (!gotTheLock) {
     // 先在主窗口 HWND 仍有效时关闭 DWM iconic 缩略图，避免任务栏保留等待位图的缓存状态。
     destroyTaskbarThumbnail();
     cleanupTaskbarPlayer();
+    cleanupWallpaper();
 
     // 第一步：立即隐藏所有窗口 + 销毁托盘，用户视觉上已退出
     destroyTray();
